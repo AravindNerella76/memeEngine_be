@@ -1,7 +1,7 @@
 /** Offline test of the WhatsApp manual (own edit) flow with a fake session store and fake engine. */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { WhatsAppService } from '../services/whatsapp.service';
+import { WhatsAppService, captionOf } from '../services/whatsapp.service';
 import { UnprocessableEntityException } from '@nestjs/common';
 import { loadConfig, setConfigForTests } from '../config/app-config';
 
@@ -90,6 +90,18 @@ describe('WhatsApp manual flow', () => {
     await t.image('OM NAMO VENKATESHAYA');             // reaction + punchline: the meme gets the fixed order and labels
     assert.deepEqual(t.engineInput.assets.subjectImages.map((a: any) => a.path.split('/').pop()), ['wa_2.jpg', 'wa_3.jpg', 'wa_1.jpg', 'wa_4.jpg']);
     assert.deepEqual(t.engineInput.content.itemLabels, ['7 HILLS', '', 'HOURS OF WAITING', '5 SEC DARSHANAM']);
+  });
+
+  it('a file name WhatsApp fills in as the caption is not a label; real captions are kept', () => {
+    // pictures sent as files (original quality) arrive with their file name as the caption
+    assert.equal(captionOf({ caption: 'Screenshot_2026-11-24-03-16-25-64_1c3376b4f1f8a2b7e9d0c1', filename: 'Screenshot_2026-11-24-03-16-25-64_1c3376b4f1f8a2b7e9d0c1.jpg' }), '');
+    assert.equal(captionOf({ caption: 'WhatsApp Image 2026-11-24 at 03.16.25.jpeg', filename: 'WhatsApp Image 2026-11-24 at 03.16.25.jpeg' }), '');
+    assert.equal(captionOf({ caption: 'IMG_20261124_031625' }), '', 'a phone file name even without a filename field');
+    assert.equal(captionOf({ caption: 'PXL_20261124_031625123.jpg' }), '');
+    for (const real of ['7 HILLS', '3550 STEPS', 'HOURS OF WAITING', 'Photo 1', 'ఏడు కొండలు', 'Brahmanandam', 'RAMCHARAN_FANS', '#OMNAMOVENKATESHAYA']) {
+      assert.equal(captionOf({ caption: `  ${real} ` }), real, real);
+    }
+    assert.equal(captionOf({}), '');
   });
 
   it('a caption on the reaction image is the punchline, and Reset clears manual state', async () => {

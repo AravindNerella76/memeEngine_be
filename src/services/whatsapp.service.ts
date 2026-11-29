@@ -102,6 +102,22 @@ const GENERATING_VIRAL_TEXT = '⏳ *Making your meme.* This usually takes 2–4 
 const QUIET_MS = 75_000;
 const TYPING_REFRESH_MS = 20_000;
 
+/**
+ * The words sent with a picture. A picture sent as a file ("document", original quality) comes with its file name filled
+ * in as the caption ("Screenshot_2026-11-24-03-16-25-64_1c3376…"): that is not a label or a punchline, so it is dropped.
+ */
+export function captionOf(media: { caption?: unknown; filename?: unknown }): string {
+  const caption = String(media.caption || '').trim();
+  if (!caption) return '';
+  const file = String(media.filename || '').trim();
+  const bare = (f: string) => f.replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
+  if (file && bare(caption) === bare(file)) return '';
+  // what phones and apps name pictures: one long "word" of letters, digits, _ and - (Screenshot_2026-11-24-03-16-25,
+  // IMG_20261124_031625, PXL_20261124…), maybe with an extension. A real caption has spaces, or is short.
+  if (/^[\w\-]{18,}(\.[a-z0-9]{2,5})?$/i.test(caption) && /[_\d]/.test(caption)) return '';
+  return caption;
+}
+
 @Injectable()
 export class WhatsAppService {
   private readonly logger = new Logger(WhatsAppService.name);
@@ -914,7 +930,7 @@ export class WhatsAppService {
     // Pictures: compressed photos ("image"), original-quality files ("document": JPG/PNG/WebP/HEIC/PDF)
     if (type === 'image' || type === 'document') {
       const media = message[type] || {};
-      await this.receiveImage(session, from, { mediaId: media.id }, String(media.caption || '').trim(), type === 'image');
+      await this.receiveImage(session, from, { mediaId: media.id }, captionOf(media), type === 'image');
       return;
     }
 

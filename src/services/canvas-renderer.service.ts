@@ -271,7 +271,7 @@ export class CanvasRendererService implements OnModuleInit {
    * `keepNumbers`: a bare number ("4", "1,200", "50%", "₹10") is never the last word of a line; it moves down with the
    * word after it, the way a person sets "4 TRILLION" by hand.
    */
-  wrapText(ctx: SKRSContext2D, text: string, maxWidth: number, keepNumbers = false): string[] {
+  wrapText(ctx: SKRSContext2D, text: string, maxWidth: number, keepNumbers = false, breakLongWords = false): string[] {
     if (!text) return [];
     const resultLines: string[] = [];
     for (const paragraph of text.split('\n')) {
@@ -286,6 +286,7 @@ export class CanvasRendererService implements OnModuleInit {
         }
         words = glued;
       }
+      if (breakLongWords) words = words.flatMap(w => this.splitLongWord(ctx, w, maxWidth));
       if (words.length === 0) continue;
       let currentLine = '';
       for (const word of words) {
@@ -300,6 +301,26 @@ export class CanvasRendererService implements OnModuleInit {
       if (currentLine) resultLines.push(currentLine);
     }
     return resultLines;
+  }
+
+  /**
+   * Last resort for a single word wider than the line (a file name, a long tag): it is broken into pieces that fit, at
+   * letter boundaries (whole grapheme clusters, so Telugu letters and emoji are never split). No character changes.
+   */
+  private splitLongWord(ctx: SKRSContext2D, word: string, maxWidth: number): string[] {
+    if (ctx.measureText(word).width <= maxWidth) return [word];
+    const Seg = (Intl as any).Segmenter;
+    const letters: string[] = Seg ? Array.from(new Seg(undefined, { granularity: 'grapheme' }).segment(word), (x: any) => x.segment) : Array.from(word);
+    const out: string[] = [];
+    let cur = '';
+    for (const l of letters) {
+      if (cur && ctx.measureText(cur + l).width > maxWidth) {
+        out.push(cur);
+        cur = l;
+      } else cur += l;
+    }
+    if (cur) out.push(cur);
+    return out;
   }
 
   /** One line of meme text: outline (with shadow) then fill, as the house style always drew it. */
@@ -368,12 +389,12 @@ export class CanvasRendererService implements OnModuleInit {
    * Largest font size (from `startSize` down to `minSize`) at which `text` wraps inside `box`
    * without any line wider than the box. Returns null when even `minSize` does not fit.
    */
-  fitText(ctx: SKRSContext2D, text: string, box: BoundingBox, el: ElementStyle, startSize: number, minSize = el.minSize, lineHeight = el.lineHeight): FitResult | null {
+  fitText(ctx: SKRSContext2D, text: string, box: BoundingBox, el: ElementStyle, startSize: number, minSize = el.minSize, lineHeight = el.lineHeight, breakLongWords = false): FitResult | null {
     const start = Math.max(minSize, Math.round(startSize));
     this.setSpacing(ctx, el);
     for (let size = start; size >= minSize; size -= 2) {
       ctx.font = this.fontFor(text, el, size);
-      const lines = this.wrapText(ctx, text, box.width, el.keepNumbersWithWords);
+      const lines = this.wrapText(ctx, text, box.width, el.keepNumbersWithWords, breakLongWords);
       if (lines.some(l => ctx.measureText(l).width > box.width)) continue;
       const lineH = Math.round(size * lineHeight);
       if (lines.length * lineH <= box.height) return { size, lines, lineH };
@@ -680,6 +701,8 @@ export class CanvasRendererService implements OnModuleInit {
         box = { ...box, y: box.y - (newH - box.height), height: newH };
         fit = this.fitText(ctx, labelText, box, el, base);
       }
+      // a word longer than the picture is wide (a file name, a long tag): break it rather than lose the whole meme
+      if (!fit) fit = this.fitText(ctx, labelText, box, el, base, undefined, undefined, true);
       if (!fit) throw new TextFitError('label', `The label "${labelText.slice(0, 40)}" does not fit in its image section.`);
       textFit[`label${i + 1}`] = { size: fit.size, lines: fit.lines.length };
       const bounds = this.blockBounds(fit, box, el);
