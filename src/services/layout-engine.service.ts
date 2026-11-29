@@ -26,15 +26,17 @@ export function sanitizeGrid(grid: GridSpec | undefined | null, subjectCount: nu
   if (rows.some(r => r.slots.length < 1)) return null;
   const total = rows.reduce((a, r) => a + r.slots.length, 0);
   if (total !== subjectCount || total > 8) return null;
-  return { rows };
+  return grid.direction === 'columns' ? { rows, direction: 'columns' } : { rows };
 }
 
 /** Same structure with equal sizes. */
 export function equalizeGrid(grid: GridSpec): GridSpec {
-  return { rows: grid.rows.map(r => ({ heightWeight: 1, slots: r.slots.map(() => ({ widthWeight: 1 })) })) };
+  const rows = grid.rows.map(r => ({ heightWeight: 1, slots: r.slots.map(() => ({ widthWeight: 1 })) }));
+  return grid.direction === 'columns' ? { rows, direction: 'columns' } : { rows };
 }
 
 export function gridIsUniform(grid: GridSpec): boolean {
+  if (grid.direction === 'columns') return false; // no standard arrangement draws columns of stacked pictures
   const hs = grid.rows.map(r => r.heightWeight);
   return hs.every(h => Math.abs(h - hs[0]) < 1e-6) && grid.rows.every(r => r.slots.every(sl => Math.abs(sl.widthWeight - r.slots[0].widthWeight) < 1e-6));
 }
@@ -45,6 +47,9 @@ export interface CalculatedSlot {
   box: BoundingBox;
   labelBox?: BoundingBox;
   targetAspectRatio: number; // width / height
+  /** Row captions: the slots whose captions this one shows (the first one given), across `shadeBox` (the whole row). */
+  captionFrom?: number[];
+  shadeBox?: BoundingBox;
 }
 
 export interface ComputedMemeLayout {
@@ -60,6 +65,8 @@ export interface ComputedMemeLayout {
   subjectSlots: CalculatedSlot[];
 
   statementOverlayBox: BoundingBox | null;
+  /** The solid band the statement sits in (statementOverlayBox is then the text area inside it). */
+  statementBandBox?: BoundingBox | null;
   bulletOverlayBox: BoundingBox | null;
 
   reactionBox: BoundingBox | null;
@@ -83,6 +90,8 @@ export interface LayoutCalculationParams {
   headerHeightRatio?: number;
   subjectAspectRatios?: number[];  // Detected width / height of subject images (e.g. 0.75 for 3:4, 0.67 for 2:3)
   grid?: GridSpec;                 // Relative row/slot sizes for 'custom_grid' or unequal standard layouts
+  statementBand?: boolean;         // the statement in its own band between the pictures and the reaction
+  rowCaptions?: boolean;           // one caption across each row of pictures
   reactionAspectRatio?: number;    // Detected width / height of reaction image (e.g. 1.78 for 16:9)
   /**
    * Geometry from the meme's settings snapshot (safe margin, gaps, punchline share, minimum slot
@@ -170,8 +179,20 @@ export class LayoutEngineService {
       };
     }
 
+    // 2b. Statement band: its own strip just above the reaction (the pictures end above it)
+    let statementBandBox: BoundingBox | null = null;
+    let bandTextBox: BoundingBox | null = null;
+    let subjectBottom = reactionY - sectionGap;
+    if (params.statementBand && hasStatement) {
+      const bandH = Math.round(height * 0.165);
+      statementBandBox = { x: 0, y: subjectBottom - bandH, width, height: bandH };
+      const bx = inset(36);
+      bandTextBox = { x: bx, y: statementBandBox.y + 12, width: width - 2 * bx, height: bandH - 24 };
+      subjectBottom = statementBandBox.y - sectionGap;
+    }
+
     // 3. Subject Section (Remaining height between header and reaction)
-    const subjectSectionH = reactionY - sectionGap - currentY;
+    const subjectSectionH = subjectBottom - currentY;
     const subjectSectionBox: BoundingBox = {
       x: 0,
       y: currentY,
@@ -324,6 +345,8 @@ export class LayoutEngineService {
       // Images join seamlessly in the center with 0 gap
       const colW = Math.floor(subjectSectionBox.width / 2);
       const colW2 = subjectSectionBox.width - colW;
+      // house style rev 4: room for two big caption lines (the pages' own captions), older memes keep 70 px
+      const capH = (st?.rev ?? 0) >= 4 ? Math.min(130, Math.round(subjectSectionBox.height * 0.22)) : 70;
       for (let i = 0; i < 2; i++) {
         const x = i === 0 ? 0 : colW;
         const w = i === 0 ? colW : colW2;
@@ -333,9 +356,9 @@ export class LayoutEngineService {
           box: { x, y: subjectSectionBox.y, width: w, height: subjectSectionBox.height },
           labelBox: {
             x: x + 15,
-            y: subjectSectionBox.y + subjectSectionBox.height - 80,
+            y: subjectSectionBox.y + subjectSectionBox.height - capH - 10,
             width: w - 30,
-            height: 70
+            height: capH
           },
           targetAspectRatio: w / subjectSectionBox.height
         });
@@ -344,12 +367,15 @@ export class LayoutEngineService {
 
     // Gaps between subject images (the background colour shows through) and the safe margin
     if (imageGap > 0 || safe > 0) subjectSlots = subjectSlots.map(sl => this.applySlotSpacing(sl, subjectSectionBox, imageGap, safe, width));
+    if (params.rowCaptions) subjectSlots = this.rowCaptionSlots(subjectSlots, st?.rev ?? 0, safe, width);
 
     // 6. Statement and Bullet Point Overlays
     let statementOverlayBox: BoundingBox | null = null;
     let bulletOverlayBox: BoundingBox | null = null;
 
-    if (hasStatement) {
+    if (hasStatement && bandTextBox) {
+      statementOverlayBox = bandTextBox;
+    } else if (hasStatement) {
       const overlayH = Math.min(230, Math.round(subjectSectionBox.height * 0.42));
       const ox = inset(40);
       statementOverlayBox = {
@@ -381,6 +407,7 @@ export class LayoutEngineService {
       subjectSectionBox,
       subjectSlots,
       statementOverlayBox,
+      ...(statementBandBox ? { statementBandBox } : {}),
       bulletOverlayBox,
       reactionBox,
       reactionTagBox,
@@ -413,8 +440,52 @@ export class LayoutEngineService {
     return { ...sl, box, labelBox, targetAspectRatio: box.width / box.height };
   }
 
+  /**
+   * One caption per row, across the whole row: the row's first slot carries it (and its fade covers the row), the
+   * others carry none. Captions are taken from the row's pictures, the first one given.
+   */
+  private rowCaptionSlots(slots: CalculatedSlot[], rev: number, safe: number, canvasWidth: number): CalculatedSlot[] {
+    const rows: CalculatedSlot[][] = [];
+    for (const sl of [...slots].sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x)) {
+      const row = rows.find(r => Math.abs(r[0].box.y - sl.box.y) < 2);
+      if (row) row.push(sl);
+      else rows.push([sl]);
+    }
+    const out = slots.map(sl => ({ ...sl, labelBox: undefined as BoundingBox | undefined }));
+    for (const row of rows) {
+      const left = Math.min(...row.map(s => s.box.x));
+      const right = Math.max(...row.map(s => s.box.x + s.box.width));
+      const top = Math.min(...row.map(s => s.box.y));
+      const bottom = Math.max(...row.map(s => s.box.y + s.box.height));
+      const h = bottom - top;
+      const capH = Math.min(rev >= 3 ? 78 : 60, Math.round(h * 0.3));
+      const x = Math.max(left + 16, safe);
+      const first = out[row[0].index];
+      first.labelBox = { x, y: bottom - capH - 8, width: Math.max(40, Math.min(right - 16, canvasWidth - safe) - x), height: capH };
+      first.captionFrom = row.map(s => s.index);
+      first.shadeBox = { x: left, y: top, width: right - left, height: h };
+    }
+    return out;
+  }
+
   /** Deterministic tiling of the subject section from relative weights (exact, no gaps, no overlaps). */
   gridSlots(section: BoundingBox, grid: GridSpec): CalculatedSlot[] {
+    if (grid.direction === 'columns') {
+      // the same tiling turned on its side: lay out a transposed section, then swap x/y and width/height back
+      const t = this.gridSlots({ x: section.y, y: section.x, width: section.height, height: section.width }, { rows: grid.rows });
+      return t.map((sl, i) => {
+        const b = sl.box;
+        const box = { x: b.y, y: b.x, width: b.height, height: b.width };
+        const lh = Math.min(110, Math.max(50, Math.round(box.height * 0.2)));
+        return {
+          index: i,
+          role: sl.role.replace(/^subject_r(\d+)c(\d+)$/, 'subject_c$1r$2'),
+          box,
+          labelBox: { x: box.x + 8, y: box.y + box.height - lh - 8, width: Math.max(40, box.width - 16), height: lh },
+          targetAspectRatio: box.width / box.height
+        };
+      });
+    }
     const slots: CalculatedSlot[] = [];
     const totalH = grid.rows.reduce((a, r) => a + r.heightWeight, 0);
     let y = section.y;

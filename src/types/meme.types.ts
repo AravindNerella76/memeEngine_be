@@ -31,6 +31,12 @@ export type ImageArrangementMode =
 /** Relative row heights and slot widths for 'custom_grid' (and for unequal standard layouts). */
 export interface GridSpec {
   rows: { heightWeight: number; slots: { widthWeight: number }[] }[];
+  /**
+   * 'columns': every entry of `rows` is a COLUMN instead (heightWeight = its share of the width, its slots stacked
+   * top to bottom with widthWeight = their share of the height), e.g. one tall picture beside two stacked ones.
+   * Missing = rows.
+   */
+  direction?: 'rows' | 'columns';
 }
 
 /** Per-element text size multipliers (applied on top of fontSizeScale). */
@@ -136,6 +142,8 @@ export interface AssetRights {
 export interface MemeAssets {
   subjectImages: UploadedAsset[];  // Ordered subject images with explicit roles & labels
   reactionImage?: UploadedAsset;   // Dedicated reaction / punchline scene image
+  /** A second reaction picture: the reaction panel is then split, the two side by side (punchline across both). */
+  reactionImage2?: UploadedAsset;
 }
 
 /**
@@ -211,6 +219,14 @@ export interface LayoutConfiguration {
   gridRows?: number;
   grid?: GridSpec;                 // Relative row/slot sizes ('custom_grid' or unequal layouts)
   gapSize: number;                 // Border spacing between cells (0 or 2-4px)
+  /** The statement sits in its own solid band between the pictures and the reaction, not over the pictures. */
+  statementBand?: boolean;
+  /** One caption per row of pictures, across the whole row (the first caption given in that row). */
+  rowCaptions?: boolean;
+  /** The page layout this meme was made from (see design/page-layouts.ts), for display only. */
+  preset?: string;
+  /** The saved layout (meme_formats) this meme was made from, for display only. */
+  formatId?: string;
 }
 
 /**

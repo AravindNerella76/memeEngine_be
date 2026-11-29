@@ -130,6 +130,9 @@ export class MemeAssetsSchema {
 
   @Prop({ type: UploadedAssetSchema })
   reactionImage?: UploadedAssetSchema;
+
+  @Prop({ type: UploadedAssetSchema })
+  reactionImage2?: UploadedAssetSchema;
 }
 
 @Schema({ _id: false })
@@ -229,7 +232,19 @@ export class LayoutConfigurationSchema {
 
   /** Relative row heights / slot widths for custom_grid and unequal layouts */
   @Prop({ type: Object })
-  grid?: { rows: { heightWeight: number; slots: { widthWeight: number }[] }[] };
+  grid?: { rows: { heightWeight: number; slots: { widthWeight: number }[] }[]; direction?: 'rows' | 'columns' };
+
+  @Prop()
+  statementBand?: boolean;
+
+  @Prop()
+  rowCaptions?: boolean;
+
+  @Prop()
+  preset?: string;
+
+  @Prop()
+  formatId?: string;
 }
 
 @Schema({ _id: false })

@@ -12,7 +12,8 @@ import {
   UploadedFiles,
   Res,
   HttpCode,
-  HttpException
+  HttpException,
+  Optional
 } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
@@ -22,6 +23,9 @@ import { Response } from 'express';
 import * as fs from 'fs';
 import * as path from 'path';
 import { MemeEngineService } from '../services/meme-engine.service';
+import { FormatLibraryService } from '../services/format-library.service';
+import { pageLayout } from '../design/page-layouts';
+import type { LayoutConfiguration } from '../types/meme.types';
 import { ViralAdaptationService } from '../services/viral-adaptation.service';
 import { ThumbnailService } from '../services/thumbnail.service';
 import { UploadedAsset } from '../types/meme.types';
@@ -207,7 +211,8 @@ export class MemeController {
     private readonly memeEngine: MemeEngineService,
     private readonly viralAdaptation: ViralAdaptationService,
     private readonly thumbnails: ThumbnailService,
-    private readonly jobs: AdaptationJobService
+    private readonly jobs: AdaptationJobService,
+    @Optional() private readonly formats?: FormatLibraryService
   ) {}
 
   /**
@@ -421,7 +426,8 @@ export class MemeController {
     FileFieldsInterceptor(
       [
         { name: 'subjectImages', maxCount: 10 },
-        { name: 'reactionImage', maxCount: 1 }
+        { name: 'reactionImage', maxCount: 1 },
+        { name: 'reactionImage2', maxCount: 1 }
       ],
       uploadOptions
     )
@@ -431,12 +437,17 @@ export class MemeController {
     files: {
       subjectImages?: MulterUploadedFile[];
       reactionImage?: MulterUploadedFile[];
+      reactionImage2?: MulterUploadedFile[];
     },
     @Body('payload') rawPayload: unknown
   ) {
     const uploaded = flattenUploads(files);
     try {
-      return await this.memeEngine.generateMeme(await this.assembleManual(files, rawPayload, uploaded));
+      const input = await this.assembleManual(files, rawPayload, uploaded);
+      const meme = await this.memeEngine.generateMeme(input);
+      // a saved layout counts as used once a meme is made with it (previews do not count)
+      if (input.layout?.formatId && this.formats) this.formats.markUsed(input.layout.formatId).catch(() => undefined);
+      return meme;
     } catch (err) {
       discardUploads(uploaded);
       throw err;
@@ -455,7 +466,8 @@ export class MemeController {
     FileFieldsInterceptor(
       [
         { name: 'subjectImages', maxCount: 10 },
-        { name: 'reactionImage', maxCount: 1 }
+        { name: 'reactionImage', maxCount: 1 },
+        { name: 'reactionImage2', maxCount: 1 }
       ],
       uploadOptions
     )
@@ -465,6 +477,7 @@ export class MemeController {
     files: {
       subjectImages?: MulterUploadedFile[];
       reactionImage?: MulterUploadedFile[];
+      reactionImage2?: MulterUploadedFile[];
     },
     @Body('payload') rawPayload: unknown
   ) {
@@ -485,7 +498,7 @@ export class MemeController {
 
   /** The uploaded pictures and the JSON payload of the manual form, checked and put together. */
   private async assembleManual(
-    files: { subjectImages?: MulterUploadedFile[]; reactionImage?: MulterUploadedFile[] },
+    files: { subjectImages?: MulterUploadedFile[]; reactionImage?: MulterUploadedFile[]; reactionImage2?: MulterUploadedFile[] },
     rawPayload: unknown,
     uploaded: MulterUploadedFile[]
   ) {
@@ -520,7 +533,49 @@ export class MemeController {
       };
     }
 
-    return { content, assets: { subjectImages, reactionImage }, design, layout };
+    const finalLayout = await this.resolveLayout(layout, subjectImages.length, Boolean(content.headline));
+    // a second reaction picture only for a layout made for two (it shares the panel with the first)
+    let reactionImage2: UploadedAsset | undefined;
+    const rx2 = files?.reactionImage2?.[0];
+    if (rx2 && reactionImage && pageLayout(finalLayout?.preset)?.reactions === 2) {
+      reactionImage2 = {
+        id: randomUUID(),
+        originalName: sanitizeDisplayName(rx2.originalname),
+        filename: rx2.filename,
+        path: rx2.path,
+        mimeType: rx2.mimetype,
+        role: 'reaction_punchline',
+        orderIndex: 100
+      };
+    }
+
+    return { content, assets: reactionImage2 ? { subjectImages, reactionImage, reactionImage2 } : { subjectImages, reactionImage }, design, layout: finalLayout };
+  }
+
+  /**
+   * A layout chosen by id becomes its structure here, on the server: a page layout (design/page-layouts.ts) or a
+   * saved one. The number of pictures must suit it. Style still comes from Settings.
+   */
+  private async resolveLayout(layout: Partial<LayoutConfiguration> | undefined, subjectCount: number, hasHeadline: boolean): Promise<Partial<LayoutConfiguration> | undefined> {
+    if (!layout) return layout;
+    const { preset, formatId, ...rest } = layout;
+    const p = pageLayout(preset);
+    if (p) {
+      if (subjectCount < p.minSlots || subjectCount > p.maxSlots) {
+        const need = p.slots ? `${p.slots}` : `${p.minSlots} to ${p.maxSlots}`;
+        throw new BadRequestException(`The layout "${p.name}" needs ${need} subject images; there ${subjectCount === 1 ? 'is' : 'are'} ${subjectCount}.`);
+      }
+      return { ...rest, memeType: p.memeType, ...p.layout(subjectCount) };
+    }
+    if (formatId) {
+      const f = this.formats ? await this.formats.get(formatId) : null;
+      if (!f) throw new BadRequestException('That saved layout no longer exists. Pick another one.');
+      if (f.slotCount !== subjectCount) {
+        throw new BadRequestException(`The layout "${f.name || 'Unnamed layout'}" needs ${f.slotCount} subject images; there ${subjectCount === 1 ? 'is' : 'are'} ${subjectCount}.`);
+      }
+      return { ...rest, ...FormatLibraryService.layoutFor(f, hasHeadline), formatId };
+    }
+    return rest;
   }
 
   /**

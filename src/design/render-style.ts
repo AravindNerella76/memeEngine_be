@@ -36,7 +36,8 @@ export interface StyleSnapshot {
   /**
    * Text rules in force when the snapshot was taken. 2 (2026-11-24): a number stays on the line of the word after it
    * ("4 TRILLION", never "OVER 4" / "TRILLION"). 3 (2026-11-24): a picture counts as a text card (shown whole) only
-   * when most of it is its background colour. Missing on older snapshots, which keep everything as it was.
+   * when most of it is its background colour. 4 (2026-11-29): two pictures side by side leave room for two big caption
+   * lines, like the pages' own. Missing on older snapshots, which keep everything as it was.
    */
   rev?: number;
   roles: Record<TextRoleId, { typography: RoleTypography; effects: RoleEffects }>;
@@ -71,7 +72,7 @@ export function styleSnapshotFromSettings(s: AppSettings): StyleSnapshot {
   const ip = s.imageProcessing;
   return {
     version: 2,
-    rev: 3,
+    rev: 4,
     roles: Object.fromEntries(TEXT_ROLES.map(r => [r, { typography: clone(s.typography.roles[r]), effects: clone(s.effects.roles[r]) }])) as StyleSnapshot['roles'],
     canvas: clone(s.canvas),
     image: {

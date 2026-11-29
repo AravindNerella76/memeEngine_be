@@ -279,7 +279,8 @@ export class MemeEngineService implements OnModuleInit {
 
     const subjects = (assets?.subjectImages || []).map((a, i) => approve(a, `Subject image ${i + 1}`));
     const reactionImage = assets?.reactionImage ? approve(assets.reactionImage, 'Reaction image') : undefined;
-    return { subjectImages: subjects, reactionImage };
+    const reactionImage2 = assets?.reactionImage2 && reactionImage ? approve(assets.reactionImage2, 'Second reaction image') : undefined;
+    return reactionImage2 ? { subjectImages: subjects, reactionImage, reactionImage2 } : { subjectImages: subjects, reactionImage };
   }
 
   private async measureAssets(assets: MemeAssets, loader: (p: string) => Promise<any> = loadImage): Promise<{ subjectAspectRatios: number[]; reactionAspectRatio: number }> {
@@ -757,7 +758,7 @@ export class MemeEngineService implements OnModuleInit {
     const subjects = approved.subjectImages;
     for (const { slot, st } of changes) subjects[slot - 1] = { ...subjects[slot - 1], path: `staged:${st.token}`, focalX: st.focus?.x, focalY: st.focus?.y };
     const stagedImg = async (p: string) => (p.startsWith('staged:') ? loadImage(selection.get(p.slice(7)).buf) : loadImage(p));
-    const preview: MemeAssets = { subjectImages: subjects, reactionImage: approved.reactionImage };
+    const preview: MemeAssets = { subjectImages: subjects, reactionImage: approved.reactionImage, ...(approved.reactionImage2 ? { reactionImage2: approved.reactionImage2 } : {}) };
     const ratios = await this.measureAssets(preview, stagedImg);
     const { render } = await layoutAndRender(this.layoutEngine, this.canvasRenderer, design, layout, content, preview, ratios, { formats: ['jpeg'], loadImage: stagedImg });
     return { image: `data:image/jpeg;base64,${render.jpegBuffer.toString('base64')}`, width: render.width, height: render.height };
@@ -799,7 +800,7 @@ export class MemeEngineService implements OnModuleInit {
         appliedChanges.push(`Image ${slot} replaced with ${how}: ${String(next.originalName).slice(0, 60)}`);
       }
 
-      const newAssets = this.approveAssets({ subjectImages: subjects, reactionImage: assets.reactionImage });
+      const newAssets = this.approveAssets({ subjectImages: subjects, reactionImage: assets.reactionImage, ...((assets as any).reactionImage2 ? { reactionImage2: (assets as any).reactionImage2 } : {}) });
       const ratios = await this.measureAssets(newAssets);
       const { render } = await layoutAndRender(this.layoutEngine, this.canvasRenderer, design, layout, content, newAssets, ratios);
 
@@ -939,10 +940,12 @@ export class MemeEngineService implements OnModuleInit {
     // the uploads directory, and only if no OTHER meme still references them.
     const allImages: any[] = [...(meme.assets.subjectImages || [])];
     if (meme.assets.reactionImage) allImages.push(meme.assets.reactionImage);
+    if ((meme.assets as any).reactionImage2) allImages.push((meme.assets as any).reactionImage2);
     for (const v of meme.versions || []) {
       const a = plain(v.assets);
       if (a?.subjectImages) allImages.push(...a.subjectImages);
       if (a?.reactionImage) allImages.push(a.reactionImage);
+      if (a?.reactionImage2) allImages.push(a.reactionImage2);
     }
     if (meme.referenceImage) allImages.push(meme.referenceImage);
 
@@ -956,6 +959,7 @@ export class MemeEngineService implements OnModuleInit {
         $or: [
           { 'assets.subjectImages.path': { $in: [img.path, real] } },
           { 'assets.reactionImage.path': { $in: [img.path, real] } },
+          { 'assets.reactionImage2.path': { $in: [img.path, real] } },
           { 'referenceImage.path': { $in: [img.path, real] } }
         ]
       });

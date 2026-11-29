@@ -16,6 +16,10 @@ import {
 } from '../types/meme.types';
 import { sanitizeDisplayName } from './path-guard';
 import { ReactionFraming, parseReactionFraming } from '../services/reaction-framing';
+import { PAGE_LAYOUTS } from '../design/page-layouts';
+
+const PAGE_LAYOUT_IDS = PAGE_LAYOUTS.map(p => p.id);
+const FORMAT_ID_RE = /^[0-9a-f-]{36}$/i;
 
 export const MEME_TYPES = ['facts_collage', 'comparison', 'trending_news', 'movie_update', 'custom'] as const;
 export const ARRANGEMENTS = ['auto', 'side_by_side', 'columns_3', 'columns_4', 'grid_2x2', 'stacked_rows', 'single_hero'] as const;
@@ -179,7 +183,18 @@ export function validateLayout(raw: unknown, e: Errors): Partial<LayoutConfigura
     arrangement: oneOf(raw, 'arrangement', ARRANGEMENTS, e),
     reactionHeightRatio: num(raw, 'reactionHeightRatio', 0.15, 0.6, e),
     headerHeightRatio: num(raw, 'headerHeightRatio', 0, 0.3, e),
-    gapSize: num(raw, 'gapSize', 0, 20, e)
+    gapSize: num(raw, 'gapSize', 0, 20, e),
+    // a ready-made page layout or a saved one, by id: expanded on the server (never a client-made grid)
+    preset: oneOf(raw, 'preset', PAGE_LAYOUT_IDS, e),
+    formatId: (() => {
+      const v = raw.formatId;
+      if (v === undefined || v === null || v === '') return undefined;
+      if (typeof v !== 'string' || !FORMAT_ID_RE.test(v)) {
+        e.add('layout.formatId is not a valid layout id');
+        return undefined;
+      }
+      return v;
+    })()
   }) as Partial<LayoutConfiguration>;
 }
 

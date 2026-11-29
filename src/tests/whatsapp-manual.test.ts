@@ -122,7 +122,7 @@ describe('WhatsApp manual flow', () => {
   it('rejects an invalid layout choice and unauthorised numbers', async () => {
     const t = build();
     await t.text('manual');
-    await t.text('9');
+    await t.text('99'); // past the built-in types, the page layouts and the saved layouts
     assert.equal(t.doc.state, 'MANUAL_TYPE');
     const other = await t.svc.handleUserMessage('910000000000', { type: 'text', text: { body: 'manual' } });
     assert.equal(other, undefined);
