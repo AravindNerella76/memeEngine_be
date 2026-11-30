@@ -266,6 +266,106 @@ describe('choosing one frame, or the whole picture', () => {
   });
 });
 
+/** A smooth "movie still": a soft gradient with a few large soft shapes (what an out-of-focus background looks like). */
+function still(g: any, x: number, y: number, w: number, h: number, hue: number, light: number, seed: number) {
+  g.save();
+  g.beginPath();
+  g.rect(x, y, w, h);
+  g.clip();
+  const grad = g.createLinearGradient(x, y, x + w, y + h);
+  grad.addColorStop(0, `hsl(${hue}, 40%, ${light}%)`);
+  grad.addColorStop(1, `hsl(${hue + 20}, 45%, ${light - 12}%)`);
+  g.fillStyle = grad;
+  g.fillRect(x, y, w, h);
+  let s = seed;
+  const rnd = () => ((s = (s * 1664525 + 1013904223) % 4294967296) / 4294967296);
+  for (let i = 0; i < 6; i++) {
+    const cx = x + rnd() * w;
+    const cy = y + rnd() * h;
+    const r = 60 + rnd() * 80;
+    const blob = g.createRadialGradient(cx, cy, 0, cx, cy, r);
+    blob.addColorStop(0, `hsla(${hue + rnd() * 30}, 50%, ${light + 15}%, 0.7)`);
+    blob.addColorStop(1, `hsla(${hue}, 50%, ${light}%, 0)`);
+    g.fillStyle = blob;
+    g.fillRect(cx - r, cy - r, r * 2, r * 2);
+  }
+  g.restore();
+}
+
+/** Lines of "letters" (small blocks), like a caption or subtitles. */
+function textLines(g: any, y: number, lines: number, colour: string, w = 400) {
+  g.fillStyle = colour;
+  for (let l = 0; l < lines; l++) {
+    for (let x = 30; x < w - 30; x += 14) if ((x * 7 + l * 13) % 5 !== 0) g.fillRect(x, y + l * 22, 9, 14);
+  }
+}
+
+describe('a strip of another picture cut off at an edge', () => {
+  it('leaves out a strip of the next picture at the bottom (a square preview of a taller post of stacked pictures)', async () => {
+    const img = await picture(g => {
+      still(g, 0, 0, 400, 332, 25, 55, 11);
+      still(g, 0, 332, 400, 68, 200, 30, 12);
+    });
+    const a = analyzeReactionImage(img);
+    assert.equal(a.stacked, false, 'a strip is too short to be a frame');
+    assert.equal(a.frames.length, 1);
+    assert.equal(a.frames[0].y, 0);
+    assert.ok(Math.abs(a.frames[0].height - 332) <= 8, `the picture ends at the cut (got ${a.frames[0].height})`);
+  });
+
+  it('leaves out a strip of the previous picture at the top', async () => {
+    const img = await picture(g => {
+      still(g, 0, 0, 400, 56, 200, 30, 13);
+      still(g, 0, 56, 400, 344, 25, 55, 14);
+    });
+    const f = analyzeReactionImage(img).frames[0];
+    assert.ok(Math.abs(f.y - 56) <= 8, `the picture starts after the cut (got ${f.y})`);
+    assert.equal(f.y + f.height, 400, 'and reaches the bottom');
+  });
+
+  it('keeps a caption bar on a plain ground', async () => {
+    const img = await picture(g => {
+      g.fillStyle = '#fff';
+      g.fillRect(0, 0, 400, 60);
+      textLines(g, 8, 2, '#111');
+      still(g, 0, 60, 400, 340, 25, 55, 15);
+    });
+    assert.deepEqual(analyzeReactionImage(img).frames, [{ x: 0, y: 0, width: 400, height: 400 }]);
+  });
+
+  it('keeps subtitles over the picture', async () => {
+    const img = await picture(g => {
+      still(g, 0, 0, 400, 400, 25, 45, 16);
+      textLines(g, 330, 2, '#ffd400');
+    });
+    assert.deepEqual(analyzeReactionImage(img).frames, [{ x: 0, y: 0, width: 400, height: 400 }]);
+  });
+
+  it('keeps a plain bar at an edge (letterboxing, a border)', async () => {
+    for (const colour of ['#000', '#fff']) {
+      const img = await picture(g => {
+        still(g, 0, 0, 400, 350, 25, 55, 17);
+        g.fillStyle = colour;
+        g.fillRect(0, 350, 400, 50);
+      });
+      assert.deepEqual(analyzeReactionImage(img).frames, [{ x: 0, y: 0, width: 400, height: 400 }], colour);
+    }
+  });
+
+  it('crops inside the picture without the strip; "use it as one picture" brings the strip back', () => {
+    const a: ReactionAnalysis = { width: 640, height: 640, frames: [{ x: 0, y: 0, width: 640, height: 532 }], stacked: false, autoFocus: [{ x: 0.5, y: 0.5 }] };
+    const panel = { width: 1080, height: 567 };
+    const lowest = planReactionPanel(a, { focus: [{ x: 0.5, y: 1 }] }, panel).parts[0].src;
+    assert.ok(Math.abs(lowest.y + lowest.height - 532) < 1e-9, 'dragged all the way down it stops where the picture ends');
+    const auto = planReactionPanel(a, undefined, panel, 0.36).parts[0].src;
+    assert.ok(auto.y + auto.height <= 532 + 1e-9, 'the automatic crop leaves the strip out too');
+    assert.ok(Math.abs(auto.y - (532 - auto.height) * 0.36) < 1e-9, 'placed by the Settings anchor inside the picture');
+    const all = planReactionPanel(a, { split: false, focus: [{ x: 0.5, y: 1 }] }, panel).parts[0].src;
+    assert.ok(Math.abs(all.y + all.height - 640) < 1e-9, 'with split: false the whole height is used');
+    assert.deepEqual(planReactionPanel(a, { fit: 'whole' }, panel).parts[0].src, { x: 0, y: 0, width: 640, height: 640 }, 'the whole picture is still every pixel');
+  });
+});
+
 describe('the reaction panel height', () => {
   it('is the picture\'s own shape clamped to 34-42% of the canvas, or the plan\'s ratio', () => {
     assert.equal(reactionPanelHeight(1080, 1350, 1.0), Math.round(1350 * 0.42));

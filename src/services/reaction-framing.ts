@@ -26,7 +26,8 @@ export interface Focus {
 
 /**
  * The owner's choice for one meme. Everything is optional: nothing set means "decide from the picture".
- *  - split:  false = use the picture as one scene even if it is a stack; true/undefined = show a detected stack side by side.
+ *  - split:  false = use the picture as one scene, all of it, even if it is a stack (or a strip of a neighbouring picture
+ *            was found at an edge); true/undefined = show a detected stack side by side.
  *  - frame:  show only this frame (0 is the top one) of a stack, filling the whole panel.
  *  - fit:    "whole" = the entire picture inside the panel, on a softened copy of itself (nothing is cropped).
  *  - focus:  where to centre each shown part: one entry for a single scene or a chosen frame, one per frame when side by side.
@@ -41,7 +42,10 @@ export interface ReactionFraming {
 export interface ReactionAnalysis {
   width: number;
   height: number;
-  /** In source pixels. One entry (the whole picture) when it is a single scene. */
+  /**
+   * In source pixels. One entry when it is a single scene: the whole picture, or the picture less a strip of a
+   * neighbouring one cut off at the top or bottom edge (see cutOffEdges).
+   */
   frames: Rect[];
   stacked: boolean;
   /** A suggested centre for each frame (faces found by colour); 0.5/0.5 when nothing was found. */
@@ -72,6 +76,12 @@ export interface PanelPlan {
 const SAMPLE_WIDTH = 160;
 /** A frame shorter than this share of the picture is not a frame (a stripe, a caption bar). */
 const MIN_FRAME_SHARE = 0.18;
+/**
+ * A strip of a neighbouring picture cut off at the top or bottom edge (a square preview of a taller post of stacked
+ * frames keeps a band of the next frame) is left out when it is at least this share of the height. Thinner ones are
+ * borders, and anything from MIN_FRAME_SHARE up is a frame of its own.
+ */
+const MIN_EDGE_PIECE = 0.03;
 const MAX_FRAMES = 3;
 /** Gap between side-by-side frames, in panel pixels at the 1080 px canvas. */
 export const FRAME_GAP = 6;
@@ -202,6 +212,99 @@ function findSeams(s: Sample): number[] {
   return chooseSeams(seams, h);
 }
 
+/** Average colour difference between two rows of the sample, and the share of columns that differ a lot. */
+function rowDiff(s: Sample, a: number, b: number): { mean: number; frac: number } {
+  const { w, data } = s;
+  let sum = 0;
+  let big = 0;
+  for (let x = 0; x < w; x++) {
+    const i = (a * w + x) * 4;
+    const j = (b * w + x) * 4;
+    const d = (Math.abs(data[j] - data[i]) + Math.abs(data[j + 1] - data[i + 1]) + Math.abs(data[j + 2] - data[i + 2])) / 3;
+    sum += d;
+    if (d > 22) big++;
+  }
+  return { mean: sum / w, frac: big / w };
+}
+
+/**
+ * Whether rows [y0, y1) of the sample look like part of a photo rather than a bar on a plain ground (a caption, a
+ * border, a letterbox bar): its brightness varies, and no single brightness covers most of it. A caption bar is mostly
+ * its plain ground; even a brick wall is not.
+ */
+function looksLikePhoto(s: Sample, y0: number, y1: number): boolean {
+  const bins = new Uint32Array(16);
+  let n = 0;
+  let sum = 0;
+  let sq = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = 0; x < s.w; x++) {
+      const l = luma(s.data, (y * s.w + x) * 4);
+      bins[Math.min(15, Math.floor(l / 16))]++;
+      sum += l;
+      sq += l * l;
+      n++;
+    }
+  }
+  if (!n) return false;
+  const spread = Math.sqrt(Math.max(0, sq / n - (sum / n) ** 2));
+  // a plain bar's spread is only its compression noise (0-3); a caption bar is mostly one brightness
+  return spread >= 8 && Math.max(...bins) / n < 0.6;
+}
+
+/** Rows apart that are compared inside each side of a cut (a resized cut is blurred over a row or two). */
+const EDGE_STEP = 5;
+
+/**
+ * How clearly one photo stops at row `b` (the first row below the cut) and another begins: the difference across the
+ * cut, against the change the same distance apart inside each side. Two smooth pictures meeting give a large ratio;
+ * subtitles and caption lines do not, because the text keeps changing on one side as much as across it. 0 = no cut.
+ */
+function cutScore(s: Sample, b: number): number {
+  const across = rowDiff(s, b - 3, b + 2);
+  if (across.mean < 25 || across.frac < 0.5) return 0;
+  const above = rowDiff(s, b - 3 - EDGE_STEP, b - 3).mean;
+  const below = rowDiff(s, b + 2, b + 2 + EDGE_STEP).mean;
+  const ratio = across.mean / Math.max(above, below, 4);
+  return ratio >= 2.5 ? ratio : 0;
+}
+
+/**
+ * The part of a single-scene picture that is the picture: without a strip of a neighbouring photo cut off at the top
+ * or bottom edge. Such a strip is what a square preview of a taller post of stacked frames keeps of the next frame; it
+ * is too short to be a frame, and showing it puts a band of an unrelated picture into the panel. Only a clear cut (see
+ * cutScore), a strip of MIN_EDGE_PIECE..MIN_FRAME_SHARE of the height, and a strip that looks like a photo count.
+ */
+function cutOffEdges(s: Sample): Rect {
+  const { h } = s;
+  const whole: Rect = { x: 0, y: 0, width: s.w, height: h };
+  const lo = Math.max(3 + EDGE_STEP, Math.round(h * MIN_EDGE_PIECE));
+  const hi = Math.floor(h * MIN_FRAME_SHARE);
+  if (hi <= lo) return whole;
+  const best = (from: number, to: number) => {
+    let pick = 0;
+    let score = 0;
+    for (let b = from; b < to; b++) {
+      const v = cutScore(s, b);
+      if (v > score) [pick, score] = [b, v];
+    }
+    return pick;
+  };
+  const t = best(lo, hi); // first row of the picture below a strip at the top
+  const b = best(h - hi + 1, h - lo + 1); // first row of a strip at the bottom
+  let top = t > 0 && looksLikePhoto(s, 0, t) ? t : 0;
+  let bottom = b > 0 && looksLikePhoto(s, b, h) ? b : h;
+  // a dark divider at the cut belongs to neither picture
+  const dark = (row: number) => {
+    let sum = 0;
+    for (let x = 0; x < s.w; x++) sum += luma(s.data, (row * s.w + x) * 4);
+    return sum / s.w < 30;
+  };
+  if (top > 0) while (top < bottom - 1 && dark(top)) top++;
+  if (bottom < h) while (bottom - 1 > top && dark(bottom - 1)) bottom--;
+  return { x: 0, y: top, width: s.w, height: bottom - top };
+}
+
 /** Skin-coloured pixels (a classic YCbCr range, widened for darker skin tones). */
 function skinAt(d: Uint8ClampedArray, i: number): boolean {
   const r = d[i];
@@ -294,10 +397,16 @@ export function analyzeReactionImage(img: any): ReactionAnalysis {
     return { x: 0, y: top, width: s.w, height: bottom - top };
   });
   const tooShort = frames.some(f => f.height < s.h * MIN_FRAME_SHARE);
-  if (frames.length < 2 || frames.length > MAX_FRAMES || tooShort) frames = [{ x: 0, y: 0, width: s.w, height: s.h }];
+  // one scene: all of it, less a strip of a neighbouring picture cut off at an edge
+  if (frames.length < 2 || frames.length > MAX_FRAMES || tooShort) frames = [cutOffEdges(s)];
 
   const autoFocus = frames.map(f => (frames.length > 1 ? faceFocus(s, f) : { x: 0.5, y: 0.5 }));
-  const toSource = (f: Rect): Rect => ({ x: 0, y: Math.round(f.y * s.scale), width, height: Math.min(height - Math.round(f.y * s.scale), Math.round(f.height * s.scale)) });
+  const toSource = (f: Rect): Rect => {
+    const y = Math.round(f.y * s.scale);
+    // a frame that reaches the bottom of the sample reaches the bottom of the picture (no rounding gap)
+    const bottom = f.y + f.height >= s.h ? height : Math.round((f.y + f.height) * s.scale);
+    return { x: 0, y, width, height: Math.min(height, bottom) - y };
+  };
   return { width, height, frames: frames.map(toSource), stacked: frames.length > 1, autoFocus };
 }
 
@@ -315,10 +424,20 @@ function cropWindow(frame: Rect, aspect: number, focus: Focus): Rect {
 }
 
 /**
+ * What a single-scene crop is cut from: the picture less a strip of a neighbour cut off at an edge (the one frame the
+ * analysis found), or all of it when the owner said "use it as one picture" (split: false) or it is a stack used whole.
+ */
+export function singleArea(a: ReactionAnalysis, framing: ReactionFraming | undefined): Rect {
+  const whole: Rect = { x: 0, y: 0, width: a.width, height: a.height };
+  return !a.stacked && framing?.split !== false && a.frames.length === 1 ? a.frames[0] : whole;
+}
+
+/**
  * Turns the picture, the choice and the panel size into draw rectangles.
  *  - a stack (and split not switched off): the frames side by side, each cropped around its focus;
- *  - anything else: one cover crop of the whole picture. With no choice it is the long-standing crop (centred sideways,
- *    `anchorY` from the Settings from top to bottom); with a choice it is centred on the chosen point.
+ *  - anything else: one cover crop of the picture (singleArea: without a cut-off strip of a neighbour). With no choice
+ *    it is the long-standing crop (centred sideways, `anchorY` from the Settings from top to bottom); with a choice it
+ *    is centred on the chosen point.
  */
 export function planReactionPanel(a: ReactionAnalysis, framing: ReactionFraming | undefined, panel: { width: number; height: number }, anchorY = 0.36): PanelPlan {
   const aspect = panel.width / panel.height;
@@ -355,18 +474,18 @@ export function planReactionPanel(a: ReactionAnalysis, framing: ReactionFraming 
       parts.push({ src: cropWindow(frame, dest.width / dest.height, focus), dest });
     });
   } else {
-    const whole: Rect = { x: 0, y: 0, width: a.width, height: a.height };
+    const area = singleArea(a, framing);
     const point = framing?.focus?.[0];
     let src: Rect;
-    if (point) src = cropWindow(whole, aspect, { x: clamp01(point.x), y: clamp01(point.y) });
+    if (point) src = cropWindow(area, aspect, { x: clamp01(point.x), y: clamp01(point.y) });
     else {
-      const imgAspect = a.width / a.height;
-      if (imgAspect > aspect) {
-        const w = a.height * aspect;
-        src = { x: (a.width - w) * 0.5, y: 0, width: w, height: a.height };
+      const areaAspect = area.width / area.height;
+      if (areaAspect > aspect) {
+        const w = area.height * aspect;
+        src = { x: area.x + (area.width - w) * 0.5, y: area.y, width: w, height: area.height };
       } else {
-        const h = a.width / aspect;
-        src = { x: 0, y: (a.height - h) * anchorY, width: a.width, height: h };
+        const h = area.width / aspect;
+        src = { x: area.x, y: area.y + (area.height - h) * anchorY, width: area.width, height: h };
       }
       src = { x: Math.max(0, src.x), y: Math.max(0, src.y), width: src.width, height: src.height };
     }
