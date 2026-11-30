@@ -99,6 +99,11 @@ interface AnalysisDraft {
   reference: ViralUpload;
   run: Awaited<ReturnType<ViralMemeAnalyzerService['analyzeReference']>>;
   createdAt: number;
+  /**
+   * False when the reference file belongs to the caller (the WhatsApp chat keeps its screenshot for Retry): an expired
+   * or evicted draft then leaves the file alone instead of deleting it out from under the chat.
+   */
+  ownsFile: boolean;
 }
 
 const DRAFT_TTL_MS = 30 * 60 * 1000;
@@ -123,7 +128,7 @@ export class ViralAdaptationService {
 
   private dropDraft(d: AnalysisDraft, deleteFile: boolean) {
     this.drafts.delete(d.id);
-    if (deleteFile) safeDeleteFile(d.reference.path, UPLOADS_ROOT);
+    if (deleteFile && d.ownsFile) safeDeleteFile(d.reference.path, UPLOADS_ROOT);
   }
 
   private purgeDrafts() {
@@ -138,7 +143,7 @@ export class ViralAdaptationService {
    * image slots (with a crop of each from the reference). The analysis is kept for 30 minutes so
    * generating afterwards does not repeat it. Nothing is searched or generated here.
    */
-  async analyzeDraft(reference: ViralUpload) {
+  async analyzeDraft(reference: ViralUpload, opts: { keepFile?: boolean } = {}) {
     const cfg = getConfig();
     if (this.active >= cfg.adaptationMaxConcurrent) {
       throw new HttpException({ statusCode: 429, message: 'Another viral adaptation is still running. Please wait for it to finish and try again.' }, 429);
@@ -181,7 +186,7 @@ export class ViralAdaptationService {
           };
         })
       );
-      const draft: AnalysisDraft = { id: randomUUID(), reference, run, createdAt: Date.now() };
+      const draft: AnalysisDraft = { id: randomUUID(), reference, run, createdAt: Date.now(), ownsFile: !opts.keepFile };
       this.drafts.set(draft.id, draft);
       return {
         draftId: draft.id,

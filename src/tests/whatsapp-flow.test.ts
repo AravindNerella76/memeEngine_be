@@ -35,10 +35,13 @@ function harness() {
   // a pipeline that stays "busy" until the test lets it finish, reporting progress the way the real one does
   let held: Held | null = null;
   let adaptCalls = 0;
+  const analyses: any[] = [];
+  const adaptInputs: any[] = [];
   const viral: any = {
-    analyzeDraft: async () => ({ draftId: 'draft1', slots: [{ slot: 1, subject: 'Mahesh Babu' }, { slot: 2, subject: 'Allu Arjun' }] }),
+    analyzeDraft: async (_ref: any, opts: any) => (analyses.push(opts), { draftId: 'draft1', slots: [{ slot: 1, subject: 'Mahesh Babu' }, { slot: 2, subject: 'Allu Arjun' }] }),
     adapt: (input: any) => {
       adaptCalls++;
+      adaptInputs.push(input);
       const say = input.onProgress;
       say?.({ type: 'stage', stage: 'analysis', state: 'skipped' });
       say?.({ type: 'stage', stage: 'identity', state: 'done', note: 'Mahesh Babu · Allu Arjun' });
@@ -51,8 +54,10 @@ function harness() {
       });
     }
   };
+  const reactionSwaps: { id: string; file: any; opts: any }[] = [];
   const engine: any = {
-    changePunchline: async (id: string, text: string) => (punchlineChanges.push({ id, text }), { memeId: id, outputUrls: { jpeg: '/output/m.jpeg' }, content: { headline: 'HEAD', punchline: text.trim() } })
+    changePunchline: async (id: string, text: string) => (punchlineChanges.push({ id, text }), { memeId: id, outputUrls: { jpeg: '/output/m.jpeg' }, content: { headline: 'HEAD', punchline: text.trim() } }),
+    applyReactionFile: async (id: string, file: any, opts: any) => (reactionSwaps.push({ id, file, opts }), { memeId: id, outputUrls: { jpeg: '/output/m.jpeg' }, content: { headline: 'HEAD', punchline: 'Old line' } })
   };
   const publisher: any = { publishMeme: async (id: string, _v: any, caption: string) => (published.push({ id, caption }), { username: 'kanyaraasi_memes', permalink: 'https://instagram.test/p/1' }) };
   const selection: any = { stageUpload: async () => ({ token: 't' }), discard: () => {} };
@@ -85,8 +90,11 @@ function harness() {
     doc = Object.assign(make(PHONE), { state: 'AWAITING_APPROVAL', lastGeneratedMemeId: 'm1', lastGeneratedCaption: 'The caption', punchline: 'Old line', ...over });
   };
 
+  /** Everything the person was told: plain texts and the words above buttons. */
+  const said = () => [...sent, ...buttonMessages.map(b => b.body)];
+
   return {
-    svc, sent, buttonMessages, typing, published, punchlineChanges, delays, hook, text, tap, ready, reviewing,
+    svc, sent, buttonMessages, typing, published, punchlineChanges, reactionSwaps, analyses, adaptInputs, delays, hook, text, tap, ready, reviewing, said,
     get doc() { return doc; }, set doc(d) { doc = d; },
     get held() { return held as Held; }, get adaptCalls() { return adaptCalls; },
     failNextLookup: () => (failNextLookup = true)
@@ -202,7 +210,8 @@ describe('WhatsApp flow', () => {
       h.held.fail(new Error('the AI is down'));
       await making;
       assert.equal(h.doc.state, 'AWAITING_RETRY');
-      assert.ok(h.sent.some(m => m.includes('the AI is down') && m.includes('Retry')));
+      assert.ok(h.said().some(m => m.includes('the AI is down') && m.includes('Retry')));
+      assert.deepEqual(h.buttonMessages[h.buttonMessages.length - 1]?.buttons, ['cmd:AWAITING_RETRY:retry', 'cmd:AWAITING_RETRY:reset'], 'Retry and Start over can be tapped');
       assert.ok(h.doc.referenceImagePath && h.doc.reactionImagePath && h.doc.punchline === 'First line');
 
       const again = h.text('what now'); // any other text is a new punchline
@@ -257,7 +266,7 @@ describe('WhatsApp flow', () => {
       h.doc = Object.assign(h.doc || {}, { phoneNumber: PHONE, state: 'GENERATING', mode: 'viral', referenceImagePath: '/x/ref.jpg', reactionImagePath: '/x/rx.jpg', punchline: 'Saved line', manualSubjects: [], async save() { return this; } });
       await h.text('hello?');
       assert.equal(h.doc.state, 'AWAITING_RETRY');
-      assert.ok(h.sent.some(m => m.includes('lost track') && m.includes('Retry')));
+      assert.ok(h.said().some(m => m.includes('lost track') && m.includes('Retry')));
 
       const again = h.text('retry');
       await wait();
@@ -421,7 +430,13 @@ describe('WhatsApp flow', () => {
       const h = harness();
       h.doc = Object.assign({ phoneNumber: PHONE, state: 'AWAITING_RETRY', mode: 'viral', manualSubjects: [], async save() { return this; } });
       await h.svc.processIncomingWebhook(h.hook({ type: 'image', image: { id: '5' } }));
-      assert.ok(h.sent.some(m => m.includes('Retry')));
+      assert.ok(h.said().some(m => m.includes('Retry')));
+    });
+
+    it('a tap on a question that is closed is answered, never silently dropped', async () => {
+      const h = harness();
+      await h.tap('fr:whole'); // a frame choice, but no frame question is open
+      assert.ok(h.sent.some(m => m.includes('earlier step') && m.includes('Ready for a new meme')), h.sent.join(' | '));
     });
 
     it('status uses plain words, never the internal name', async () => {
@@ -437,6 +452,81 @@ describe('WhatsApp flow', () => {
       await h.svc.processIncomingWebhook(h.hook({ type: 'text', text: { body: 'hello' } }));
       assert.equal(h.typing.length, 1);
       assert.match(String(h.typing[0]), /^wamid\./);
+    });
+  });
+
+  describe('Retry is quick and never asks twice', () => {
+    it('reuses the analysis of the reference and the pictures the person sent for slots', async () => {
+      const h = harness();
+      h.ready();
+      h.doc.viralOverrides = [{ slot: 1, path: '/x/mine.jpg' }];
+      const making = h.text('First line');
+      await wait();
+      assert.equal(h.analyses.length, 1);
+      assert.deepEqual(h.analyses[0], { keepFile: true }, 'the chat keeps its screenshot when the analysis expires');
+      h.held.fail(new Error('render failed'));
+      await making;
+      assert.equal(h.doc.state, 'AWAITING_RETRY');
+      assert.equal(h.doc.viralDraftId, 'draft1', 'the analysis is kept for the retry');
+      assert.deepEqual(h.doc.viralOverrides, [{ slot: 1, path: '/x/mine.jpg' }], 'so are the pictures the person sent');
+
+      const again = h.tap('cmd:AWAITING_RETRY:retry');
+      await wait();
+      assert.equal(h.doc.state, 'GENERATING');
+      assert.equal(h.analyses.length, 1, 'the screenshot is not read again');
+      assert.equal(h.adaptInputs[1].draftId, 'draft1');
+      assert.deepEqual(h.adaptInputs[1].overrides, [{ slot: 1, token: 't' }], 'the person\'s picture is used again');
+      h.held.release();
+      await again;
+      assert.equal(h.doc.state, 'AWAITING_APPROVAL');
+      assert.equal(h.doc.viralDraftId, null, 'used up once the meme is made');
+    });
+
+    it('tapping Start over clears the chat', async () => {
+      const h = harness();
+      h.doc = Object.assign({ phoneNumber: PHONE, state: 'AWAITING_RETRY', mode: 'viral', referenceImagePath: '/x/ref.jpg', reactionImagePath: '/x/rx.jpg', punchline: 'Line', manualSubjects: [], async save() { return this; } });
+      await h.tap('cmd:AWAITING_RETRY:reset');
+      assert.equal(h.doc.state, 'IDLE');
+      assert.equal(h.doc.punchline, null);
+    });
+
+    it('a tap from an earlier step is never applied to the current one', async () => {
+      const h = harness();
+      h.ready(); // waiting for the punchline
+      await h.tap('cmd:MANUAL_TYPE:3'); // an old layout list
+      assert.equal(h.doc.state, 'AWAITING_PUNCHLINE');
+      assert.equal(h.doc.punchline, null, '"3" did not become the punchline');
+      assert.equal(h.adaptCalls, 0);
+      assert.ok(h.sent.some(m => m.includes('earlier step') && m.includes('Waiting for your punchline')));
+    });
+  });
+
+  describe('a new reaction picture for a finished meme', () => {
+    it('swaps only the reaction panel (no new pipeline run) and keeps the caption', async () => {
+      const h = harness();
+      h.reviewing({ referenceImagePath: '/x/ref.jpg', reactionImagePath: '/x/rx.jpg' });
+      await h.svc.processIncomingWebhook(h.hook({ type: 'image', image: { id: '7', caption: 'replace reaction' } }));
+      assert.equal(h.adaptCalls, 0, 'the reference is not read again and nothing is searched again');
+      assert.equal(h.reactionSwaps.length, 1);
+      assert.equal(h.reactionSwaps[0].id, 'm1');
+      assert.match(h.reactionSwaps[0].file.filePath, /wa_7\.jpg$/);
+      assert.equal(h.doc.state, 'AWAITING_APPROVAL');
+      assert.equal(h.doc.reactionImagePath, '/x/uploads/whatsapp/wa_7.jpg');
+      assert.equal(h.doc.lastGeneratedCaption, 'The caption', 'an own caption survives the swap');
+      assert.equal(h.buttonMessages.length, 1);
+      assert.deepEqual(h.buttonMessages[0].buttons, ['pub:m1', 'pl:m1', 'no:m1']);
+      assert.equal(h.buttonMessages[0].image, true, 'the new version is shown');
+    });
+
+    it('a swap the engine refuses leaves the meme as it was, with its buttons', async () => {
+      const h = harness();
+      h.reviewing();
+      h.svc.memeEngine.applyReactionFile = async () => { throw new Error('This meme already uses that reaction picture.'); };
+      await h.svc.processIncomingWebhook(h.hook({ type: 'image', image: { id: '8', caption: 'reaction' } }));
+      assert.ok(h.sent.some(m => m.includes('already uses that reaction picture') && m.includes('as it was')), h.sent.join(' | '));
+      assert.equal(h.doc.state, 'AWAITING_APPROVAL');
+      assert.equal(h.doc.lastGeneratedMemeId, 'm1');
+      assert.equal(h.buttonMessages.length, 1);
     });
   });
 });

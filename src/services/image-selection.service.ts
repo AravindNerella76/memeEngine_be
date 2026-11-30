@@ -144,6 +144,19 @@ export class ImageSelectionService {
     }
   }
 
+  /**
+   * A picture the owner gave as a link (an Instagram post): their own choice like an upload, with the post recorded as
+   * the picture's page so its origin stays visible.
+   */
+  async stageFromLink(buf: Buffer, originalName: string, sourcePage: string): Promise<StagedImage> {
+    try {
+      return await this.stage(buf, { originalName: sanitizeDisplayName(originalName), sourceType: 'user_upload', sourcePage });
+    } catch (e) {
+      if (e instanceof ImageValidationError) throw new BadRequestException(`The picture of that post was rejected: ${e.message}`);
+      throw e;
+    }
+  }
+
   /** Downloads one search result safely and stages it. Returns null when it is unusable (reported as a note). */
   private async stageCandidate(c: ImageCandidate): Promise<StagedImage | null> {
     try {

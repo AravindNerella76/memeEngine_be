@@ -58,9 +58,10 @@ export class WhatsAppController {
     // Acknowledge Meta immediately with 200 OK
     res.status(200).send('EVENT_RECEIVED');
 
-    // Process messages asynchronously in the background
+    // Process messages asynchronously in the background. Each message's own failure is answered and logged inside the
+    // service; anything that still escapes (a delivery-status report, for example) is logged here rather than lost.
     this.whatsappService.processIncomingWebhook(body).catch(err => {
-      // Logged inside service
+      this.logger.error(`WhatsApp webhook processing failed: ${err?.stack || err?.message || err}`);
     });
   }
 

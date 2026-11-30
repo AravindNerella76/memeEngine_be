@@ -35,6 +35,7 @@ function installMeta(behaviour: { upload?: 'ok' | 'fail'; message?: 'ok' | 'fail
 function build() {
   const sent: string[] = [];
   const svc: any = new WhatsAppService({} as any, {} as any, {} as any, {} as any, {} as any, {} as any);
+  svc.retryDelayMs = 0; // retries without the real pause
   const text = svc.sendTextMessage.bind(svc);
   svc.sendTextMessage = async (to: string, t: string) => (sent.push(`${to}: ${t}`), true);
   svc.__realText = text;
@@ -142,6 +143,76 @@ describe('WhatsApp pictures are uploaded, not linked', () => {
     assert.equal(image.json.image.id, 'MEDIA123');
     assert.match(image.json.image.caption, /My punchline[\s\S]*Approve/);
     assert.equal(session.state, 'AWAITING_APPROVAL');
+    assert.equal(calls.filter(c => /\/media$/.test(c.url)).length, 1, 'the picture is uploaded once and its id reused for the fallback');
+  });
+});
+
+describe('Calls to Meta are bounded in time and retried only when that is safe', () => {
+  before(() => setConfigForTests(loadConfig({ WHATSAPP_ALLOWED_PHONE: PHONE, WHATSAPP_ACCESS_TOKEN: 'tok', WHATSAPP_PHONE_NUMBER_ID: '555' } as any)));
+  after(() => {
+    globalThis.fetch = realFetch;
+    setConfigForTests(null);
+  });
+
+  const json = (body: any, status: number) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  /** Meta answers with each of `answers` in turn (the last one repeats); a function answer may throw or hang. */
+  function meta(...answers: Array<Response | ((init: any) => Promise<Response>)>) {
+    const calls: any[] = [];
+    globalThis.fetch = (async (_url: any, init: any = {}) => {
+      calls.push(typeof init.body === 'string' ? JSON.parse(init.body) : init.body);
+      const a = answers[Math.min(calls.length - 1, answers.length - 1)];
+      return typeof a === 'function' ? a(init) : a.clone();
+    }) as any;
+    return calls;
+  }
+
+  it('a rate-limited message is tried again and gets through', async () => {
+    const calls = meta(json({ error: { message: 'Too many messages', code: 130429 } }, 400), json({ messages: [{ id: 'w' }] }, 200));
+    const { svc } = build();
+    assert.equal(await svc.__realText(PHONE, 'hello'), true);
+    assert.equal(calls.length, 2);
+  });
+
+  it('Meta\'s own trouble (5xx) is tried three times in all, then reported as not sent', async () => {
+    const calls = meta(json({ error: { message: 'Service unavailable', code: 2 } }, 503));
+    const { svc } = build();
+    assert.equal(await svc.__realText(PHONE, 'hello'), false);
+    assert.equal(calls.length, 3);
+  });
+
+  it('a refusal (a bad request, an expired token) is not repeated', async () => {
+    const calls = meta(json({ error: { message: 'Invalid parameter', code: 100 } }, 400));
+    const { svc } = build();
+    assert.equal(await svc.__realText(PHONE, 'hello'), false);
+    assert.equal(calls.length, 1);
+  });
+
+  it('a connection that never got going is tried again', async () => {
+    const calls = meta(async () => { throw new TypeError('fetch failed'); }, json({ messages: [{ id: 'w' }] }, 200));
+    const { svc } = build();
+    assert.equal(await svc.__realText(PHONE, 'hello'), true);
+    assert.equal(calls.length, 2);
+  });
+
+  it('a request with no answer is given up after its time limit and not repeated (it may have gone out)', async () => {
+    const calls = meta(init => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason))));
+    const { svc } = build();
+    const started = Date.now();
+    // AbortSignal.timeout's timer does not keep Node running by itself (a server's open socket does): hold it open here
+    const keepAlive = setTimeout(() => undefined, 5_000);
+    const out = await svc.metaFetch('https://graph.facebook.com/v1/555/messages', { method: 'POST', body: '{}' }, { timeoutMs: 40 }).finally(() => clearTimeout(keepAlive));
+    assert.equal(out.ok, false);
+    assert.equal(out.status, 0);
+    assert.match(out.body.error.message, /did not answer/);
+    assert.equal(calls.length, 1);
+    assert.ok(Date.now() - started < 2000);
+  });
+
+  it('a text longer than WhatsApp allows is shortened instead of refused', async () => {
+    const calls = meta(json({ messages: [{ id: 'w' }] }, 200));
+    const { svc } = build();
+    assert.equal(await svc.__realText(PHONE, 'x'.repeat(5000)), true);
+    assert.equal(calls[0].text.body.length, 4096);
   });
 });
 

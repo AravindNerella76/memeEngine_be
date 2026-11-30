@@ -71,6 +71,27 @@ describe('WhatsApp manual flow', () => {
     assert.ok(t.sent.some(m => m.startsWith('[image]')));
   });
 
+  it('a wide picture switches to "Fit" once (said once); a "Fill" the person chose is never overridden', async () => {
+    const wide = (t: any) => {
+      let n = 0;
+      t.svc.downloadMedia = async () => ({ filePath: `/x/uploads/whatsapp/wide_${++n}.jpg`, filename: `wide_${n}.jpg`, mimeType: 'image/jpeg', width: 1200, height: 800 });
+    };
+    const auto = build();
+    wide(auto);
+    for (const m of ['manual', '1', 'skip', 'skip']) await auto.text(m);
+    await auto.image('');
+    await auto.image('');
+    assert.equal(auto.doc.manualSubjectFit, 'contain');
+    assert.equal(auto.sent.filter(m => m.includes('Wide image detected')).length, 1, 'said when it happens, not under every picture');
+
+    const chosen = build();
+    wide(chosen);
+    for (const m of ['manual', '1', 'skip', 'skip', 'fill']) await chosen.text(m);
+    await chosen.image('');
+    assert.equal(chosen.doc.manualSubjectFit, 'cover', 'the person asked for Fill');
+    assert.ok(!chosen.sent.some(m => m.includes('Wide image detected')));
+  });
+
   it('shows the pictures numbered after "done"; the order and the labels can be fixed in one message', async () => {
     const t = build();
     const sheets: string[][] = [];

@@ -217,6 +217,25 @@ export function folderListText(folders: FolderEntry[], total: number, recentCoun
   );
 }
 
+/**
+ * The same folder list as tap rows (the reply each row stands for is its number, exactly as typed in the text list),
+ * and the words above them. WhatsApp shows at most 10 rows: with more, the caller sends the text list instead.
+ */
+export function folderListRows(folders: FolderEntry[], recentCount: number): Array<{ reply: string; title: string; description: string }> {
+  const pics = (n: number) => `${n} picture${n === 1 ? '' : 's'}`;
+  return [
+    ...(recentCount ? [{ reply: '0', title: '⭐ Recently used', description: pics(recentCount) }] : []),
+    ...folders.map((f, i) => ({ reply: String(i + 1), title: cap(f.category), description: pics(f.count) }))
+  ];
+}
+
+export function folderListBody(total: number): string {
+  return (
+    `🗂️ *Your reaction library* — ${total} picture${total === 1 ? '' : 's'}\n\n` +
+    `Tap *Folders* to open one, or type words to search (for example _brahmanandam_).\n*Back* returns to your meme.`
+  );
+}
+
 /** Reads a reply at the folder list: a number, "recent", a folder name, or search words. */
 export function parseFolderReply(text: string, folders: FolderEntry[], hasRecent: boolean): { kind: 'recent' } | { kind: 'folder'; category: string } | { kind: 'search'; words: string } {
   const t = String(text || '').trim();

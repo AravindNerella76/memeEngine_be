@@ -133,4 +133,26 @@ describe('engine: swap the reaction picture', () => {
     assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
     assert.ok((results.find(r => r.status === 'rejected') as PromiseRejectedResult).reason instanceof ConflictException);
   });
+
+  it('a picture sent in the chat goes in the same way, with the owner\'s frame choice; a refusal never deletes it', async () => {
+    const file = path.join(UPLOADS_ROOT, `wa_swaptest_${randomUUID()}.jpg`);
+    fs.copyFileSync(path.join(TEST_ASSETS_ROOT, 'movie_reaction.jpg'), file);
+    materialized.push(file); // removed in after()
+    const from = doc.currentVersion;
+    const subjectsBefore = JSON.parse(JSON.stringify(doc.assets.subjectImages));
+    const updated: any = await engine.applyReactionFile(ID, { filePath: file, mimeType: 'image/jpeg' }, { framing: { fit: 'whole' } });
+    assert.equal(updated.currentVersion, from + 1);
+    // (the engine stores the canonical path: on Windows the drive letter's case can differ, so compare the unique name)
+    assert.equal(path.basename(updated.assets.reactionImage.path), path.basename(file), 'the chat\'s own file is used, not a copy');
+    assert.deepEqual(updated.design.reactionFraming, { fit: 'whole' }, 'the frame the owner chose');
+    assert.deepEqual(updated.assets.subjectImages.map((a: any) => a.filename), subjectsBefore.map((a: any) => a.filename), 'the subject pictures stay');
+    assert.equal(updated.content.punchline, 'Reaction swap');
+    const v = updated.versions[updated.versions.length - 1];
+    assert.equal(v.interpreter, 'reaction_swap');
+    assert.match(v.appliedChanges[0], /one you sent/);
+
+    await assert.rejects(engine.applyReactionFile(ID, { filePath: file, mimeType: 'image/jpeg' }), UnprocessableEntityException, 'the same picture again');
+    assert.ok(fs.existsSync(file), 'a refusal leaves the chat\'s file alone');
+    assert.equal(doc.currentVersion, from + 1);
+  });
 });

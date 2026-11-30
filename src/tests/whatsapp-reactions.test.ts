@@ -155,8 +155,14 @@ describe('WhatsApp: the reaction library', () => {
 
     await t.text('library');
     assert.equal(t.doc.state, 'LIBRARY_FOLDERS');
-    assert.ok(/Shocking \(3\)/.test(t.last()) && /Sad funny \(1\)/.test(t.last()), 'folders with counts: ' + t.last().slice(0, 120));
-    assert.ok(/Recently used/.test(t.last()), 'recently used is offered');
+    // a tap list: recently used, then each folder with its count; each row stands for the number typed in the text list
+    const folders = t.lists[t.lists.length - 1];
+    assert.deepEqual(folders.rows.map(r => [r.id, r.title, r.description]), [
+      ['cmd:LIBRARY_FOLDERS:0', '⭐ Recently used', '2 pictures'],
+      ['cmd:LIBRARY_FOLDERS:1', 'Shocking', '3 pictures'],
+      ['cmd:LIBRARY_FOLDERS:2', 'Sad funny', '1 picture']
+    ]);
+    assert.match(folders.body, /4 pictures[\s\S]*type words to search/);
 
     await t.text('1'); // Shocking
     assert.equal(t.doc.state, 'LIBRARY_PICK');
@@ -262,8 +268,24 @@ describe('WhatsApp: the "which frame?" question', () => {
     assert.equal(t.doc.state, 'AWAITING_FRAMING');
     assert.equal(t.doc.framingNext, 'viral');
     assert.ok(t.images.length >= 2, 'the sheet of choices was sent after the library sheet');
-    assert.deepEqual(t.lists[0].rows.map(r => r.id), ['fr:split', 'fr:0', 'fr:1', 'fr:whole', 'fr:single']);
-    assert.match(t.lists[0].body, /This picture has 2 frames/);
+    const question = t.lists[t.lists.length - 1]; // (the folder list before it was a tap list too)
+    assert.deepEqual(question.rows.map(r => r.id), ['fr:split', 'fr:0', 'fr:1', 'fr:whole', 'fr:single']);
+    assert.match(question.body, /This picture has 2 frames/);
+  });
+
+  it('a tapped folder opens like the typed number; without a tap list the numbered text is sent', async () => {
+    const t = build();
+    await t.image();
+    await t.text('library');
+    await t.tap('cmd:LIBRARY_FOLDERS:1');
+    assert.equal(t.doc.state, 'LIBRARY_PICK');
+    assert.deepEqual(t.doc.libraryIds, ['a1', 'a2', 'a3'], 'folder 1 (Shocking) is open');
+
+    const plain = build({ listWorks: false });
+    await plain.image();
+    await plain.text('library');
+    assert.ok(/Shocking \(3\)/.test(plain.last()) && /Sad funny \(1\)/.test(plain.last()), plain.last().slice(0, 120));
+    assert.ok(/Recently used/.test(plain.last()));
   });
 
   it('holds the punchline and the generation until the answer, and re-asks on an unclear one', async () => {

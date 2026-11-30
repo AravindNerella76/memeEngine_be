@@ -941,6 +941,50 @@ export class MemeEngineService implements OnModuleInit {
    */
   async applyReactionChange(memeId: string, imageId: string, baseVersion?: number): Promise<MemeDocument> {
     const lib = this.requireLibrary();
+    const saved = await this.replaceReactionPicture(memeId, baseVersion, async () => {
+      const file = await lib.materialize(imageId, UPLOADS_ROOT);
+      return {
+        filePath: file.filePath,
+        filename: file.filename,
+        mimeType: file.mimeType,
+        originalName: `${file.category || 'library'} (reaction library)`,
+        change: `Reaction picture replaced with one from ${file.category ? `"${file.category}"` : 'your'} folder of the reaction library`,
+        ownsFile: true
+      };
+    });
+    lib.markUsed(imageId).catch(() => undefined);
+    return saved;
+  }
+
+  /**
+   * Puts a picture the owner sent (a file already in the uploads folder, for example from the WhatsApp chat) in the
+   * reaction panel as the next version. The same as a library swap: text, subject pictures and style stay, and only the
+   * reaction panel is re-rendered (seconds, not a new pipeline run). `framing` is the owner's frame choice for a stacked
+   * picture; without one the picture is framed automatically. The file stays the caller's: a refusal never deletes it.
+   */
+  async applyReactionFile(memeId: string, file: { filePath: string; mimeType: string }, opts: { framing?: unknown; baseVersion?: number } = {}): Promise<MemeDocument> {
+    return this.replaceReactionPicture(
+      memeId,
+      opts.baseVersion,
+      async () => ({
+        filePath: file.filePath,
+        filename: path.basename(file.filePath),
+        mimeType: file.mimeType || 'image/jpeg',
+        originalName: 'your picture (sent in WhatsApp)',
+        change: 'Reaction picture replaced with one you sent',
+        ownsFile: false
+      }),
+      opts.framing
+    );
+  }
+
+  /** The shared core of a reaction swap: one change per meme at a time, and the next version or nothing at all. */
+  private async replaceReactionPicture(
+    memeId: string,
+    baseVersion: number | undefined,
+    obtain: () => Promise<{ filePath: string; filename: string; mimeType: string; originalName: string; change: string; ownsFile: boolean }>,
+    framing?: unknown
+  ): Promise<MemeDocument> {
     if (this.replacing.has(memeId)) throw new ConflictException('A change to this meme is already being applied.');
     this.replacing.add(memeId);
     let written: string | null = null;
@@ -950,15 +994,15 @@ export class MemeEngineService implements OnModuleInit {
         throw new ConflictException('This meme has changed since you opened it. Reload the page and try again.');
       }
       const assets = this.approveAssets(JSON.parse(JSON.stringify(plain(meme.assets))));
-      const file = await lib.materialize(imageId, UPLOADS_ROOT);
-      written = file.filePath;
+      const file = await obtain();
+      if (file.ownsFile) written = file.filePath;
       const fileSha = sha256(await fs.promises.readFile(file.filePath));
       const prev = assets.reactionImage;
       if (prev?.sha256 && prev.sha256 === fileSha) throw new UnprocessableEntityException('This meme already uses that reaction picture.');
 
       const reaction: UploadedAsset = {
         id: randomUUID(),
-        originalName: `${file.category || 'library'} (reaction library)`,
+        originalName: file.originalName,
         filename: file.filename,
         path: file.filePath,
         mimeType: file.mimeType,
@@ -971,7 +1015,9 @@ export class MemeEngineService implements OnModuleInit {
       };
       const newAssets = this.approveAssets({ subjectImages: assets.subjectImages, reactionImage: reaction });
       const design = this.normalizeDesign(plain(meme.design));
+      // the earlier framing was for the old picture: the owner's new choice, or automatic
       delete (design as any).reactionFraming;
+      if (framing && typeof framing === 'object') (design as any).reactionFraming = framing;
       const layout: LayoutConfiguration = plain(meme.layout);
       const content: MemeContent = plain(meme.content);
       const ratios = await this.measureAssets(newAssets);
@@ -980,7 +1026,6 @@ export class MemeEngineService implements OnModuleInit {
 
       const nextVersion = Math.max(meme.currentVersion || 1, ...(meme.versions || []).map(v => v.versionNumber || 0)) + 1;
       const outputs = this.writeOutputs(memeId, nextVersion, render, newAssets.subjectImages);
-      const folder = file.category ? `"${file.category}"` : 'your';
       const change: ImageChangeRecord = {
         slot: 0, // 0 = the reaction panel (subject pictures are 1..n)
         at: new Date().toISOString(),
@@ -1002,14 +1047,13 @@ export class MemeEngineService implements OnModuleInit {
         layout,
         content,
         ...outputs,
-        appliedChanges: [`Reaction picture replaced with one from ${folder} folder of the reaction library`],
+        appliedChanges: [file.change],
         interpreter: 'reaction_swap',
         assets: JSON.parse(JSON.stringify(newAssets)),
         imageChanges: [change]
       } as any);
       const saved = await meme.save();
       written = null; // the version owns the file now
-      lib.markUsed(imageId).catch(() => undefined);
       return saved;
     } catch (e) {
       if (written) safeDeleteFile(written, UPLOADS_ROOT);

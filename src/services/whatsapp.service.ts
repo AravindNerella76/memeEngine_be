@@ -3,7 +3,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { AsyncLocalStorage } from 'async_hooks';
 import type { ProgressSink } from '../jobs/adaptation-progress';
 import { buildCaption } from './instagram-caption';
@@ -29,6 +29,8 @@ import { ReactionAnalysis, ReactionFraming, analyzeReactionImage } from './react
 import {
   SHEET_PAGE,
   describeFraming,
+  folderListBody,
+  folderListRows,
   folderListText,
   framingFromRow,
   framingOptions,
@@ -102,6 +104,44 @@ const GENERATING_VIRAL_TEXT = '⏳ *Making your meme.* This usually takes 2–4 
 const QUIET_MS = 75_000;
 const TYPING_REFRESH_MS = 20_000;
 
+/**
+ * Every call to Meta is bounded in time: a hung connection would otherwise hold the person's line (their messages are
+ * handled one at a time) until the operating system gives up, minutes later. An upload carries the picture, so it gets longer.
+ */
+const META_TIMEOUT_MS = 20_000;
+const META_UPLOAD_TIMEOUT_MS = 60_000;
+const META_DOWNLOAD_TIMEOUT_MS = 90_000;
+/**
+ * Meta's answers worth another try: rate limits (4, 17, 341, 80007, 130429, 131056 the per-recipient limit) and its own
+ * temporary trouble (1, 2, 131000, 131016). Anything else (a bad request, an expired token) fails the same way every time.
+ */
+const META_RETRYABLE_CODES = new Set([1, 2, 4, 17, 341, 80007, 130429, 131000, 131016, 131056]);
+/** WhatsApp limits: a text message body, an interactive body, an uploaded picture. */
+const TEXT_MAX = 4096;
+const INTERACTIVE_BODY_MAX = 1024;
+const UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
+/** An uploaded picture's id can be sent again for 30 days; reusing it for a while saves uploading the same bytes twice. */
+const MEDIA_ID_TTL_MS = 6 * 3600 * 1000;
+const MEDIA_ID_CACHE_MAX = 64;
+/** Old picture sheets are swept at most this often (the output folder holds every meme, so listing it is not free). */
+const SHEET_SWEEP_EVERY_MS = 30 * 60 * 1000;
+
+/** What Meta answered (status 0: no answer at all — a network failure or the time limit). */
+interface MetaResult {
+  ok: boolean;
+  status: number;
+  body: any;
+}
+
+/**
+ * What follows once the reaction picture (and its frame) is settled: a new viral meme, a manual meme, or — for a meme
+ * already waiting for approval — only its reaction panel swapped (seconds, the rest of the meme untouched).
+ */
+type ReactionNext = 'viral' | 'manual' | 'swap';
+
+/** A picture to send: its bytes (in memory or on disk) to upload, and its public address as the fallback. */
+type OutgoingPicture = { buffer?: Buffer; filePath?: string; mimeType?: string; url: string };
+
 @Injectable()
 export class WhatsAppService {
   private readonly logger = new Logger(WhatsAppService.name);
@@ -163,45 +203,81 @@ export class WhatsAppService {
     return { ...env, accessToken: c.accessToken, phoneNumberId: c.phoneNumberId, verifyToken: c.verifyToken, appSecret: c.appSecret, allowedPhone: c.allowedPhone };
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Talking to Meta: one place that sends, bounds the wait, retries what is worth retrying, and notes token trouble
+  // ---------------------------------------------------------------------------------------------
+
+  /** The pause before retry `attempt` (0-based); tests set it to 0. Meta's own Retry-After wins when it gives one. */
+  protected retryDelayMs = 700;
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * One request to Meta. Rate limits, 5xx answers and connections that never got going are tried again (twice, with a
+   * growing pause); a request that ran out of time is not, since Meta may have acted on it and a message would go out
+   * twice. Never throws.
+   */
+  private async metaFetch(url: string, init: RequestInit, opts: { timeoutMs?: number; retries?: number } = {}): Promise<MetaResult> {
+    const timeoutMs = opts.timeoutMs ?? META_TIMEOUT_MS;
+    const retries = opts.retries ?? 2;
+    for (let attempt = 0; ; attempt++) {
+      let res: Response;
+      try {
+        res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+      } catch (err: any) {
+        const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+        if (timedOut || attempt >= retries) {
+          return { ok: false, status: 0, body: { error: { message: timedOut ? `WhatsApp did not answer within ${timeoutMs / 1000}s` : String(err?.cause?.code || err?.message || err) } } };
+        }
+        await this.sleep(this.retryDelayMs * 3 ** attempt);
+        continue;
+      }
+      const body: any = await res.json().catch(() => ({}));
+      if (res.ok) return { ok: true, status: res.status, body };
+      const retryable = res.status === 429 || res.status >= 500 || META_RETRYABLE_CODES.has(Number(body?.error?.code));
+      if (!retryable || attempt >= retries) return { ok: false, status: res.status, body };
+      const after = Number(res.headers.get('retry-after'));
+      await this.sleep(after > 0 ? Math.min(after, 10) * 1000 : this.retryDelayMs * 3 ** attempt);
+    }
+  }
+
+  /**
+   * POSTs to this number's `messages` or `media` edge. Returns null when no token or phone number ID is set. A refusal is
+   * reported to the credentials service (so an expired token shows in Settings), and so is the next success.
+   */
+  private async metaPost(edge: 'messages' | 'media', body: { json?: unknown; form?: FormData }, opts: { timeoutMs?: number; retries?: number } = {}): Promise<MetaResult | null> {
+    const cfg = await this.currentCredentials();
+    if (!cfg.accessToken || !cfg.phoneNumberId) return null;
+    const headers: Record<string, string> = { Authorization: `Bearer ${cfg.accessToken}` };
+    if (body.json !== undefined) headers['Content-Type'] = 'application/json';
+    const out = await this.metaFetch(
+      `https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/${edge}`,
+      { method: 'POST', headers, body: body.form ?? JSON.stringify(body.json) },
+      opts
+    );
+    if (out.status !== 0) this.credentials?.noteSendResult(out.ok ? null : out.body);
+    return out;
+  }
+
+  /** Sends one message (any type). False when it could not be sent; the reason is logged as `what`. */
+  private async sendMessage(to: string, message: Record<string, unknown>, what: string): Promise<boolean> {
+    const out = await this.metaPost('messages', { json: { messaging_product: 'whatsapp', recipient_type: 'individual', to, ...message } });
+    if (!out) {
+      this.logger.error(`WhatsApp credentials missing in configuration (could not send ${what})`);
+      return false;
+    }
+    if (!out.ok) this.logger.warn(`Could not send WhatsApp ${what}: ${JSON.stringify(out.body)}`);
+    return out.ok;
+  }
+
   /**
    * Sends a plain text WhatsApp message via Meta Cloud API
    */
   async sendTextMessage(to: string, text: string): Promise<boolean> {
-    const cfg = await this.currentCredentials();
-    if (!cfg.accessToken || !cfg.phoneNumberId) {
-      this.logger.error('WhatsApp credentials missing in configuration');
-      return false;
-    }
-
-    try {
-      const url = `https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`;
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${cfg.accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          recipient_type: 'individual',
-          to,
-          type: 'text',
-          text: { preview_url: false, body: text }
-        })
-      });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        this.logger.error(`Failed to send WhatsApp message: ${JSON.stringify(errJson)}`);
-        this.credentials?.noteSendResult(errJson);
-        return false;
-      }
-      this.credentials?.noteSendResult(null);
-      return true;
-    } catch (err: any) {
-      this.logger.error(`Error sending WhatsApp message: ${err?.message || err}`);
-      return false;
-    }
+    const body = text.length > TEXT_MAX ? `${text.slice(0, TEXT_MAX - 1)}…` : text;
+    return this.sendMessage(to, { type: 'text', text: { preview_url: false, body } }, 'message');
   }
 
   /**
@@ -222,30 +298,46 @@ export class WhatsAppService {
    * can be sent to the user right away (and stays valid for 30 days).
    */
   async uploadMedia(buffer: Buffer, mimeType: string, filename: string): Promise<string | null> {
-    const cfg = await this.currentCredentials();
-    if (!cfg.accessToken || !cfg.phoneNumberId) return null;
-    try {
-      const form = new FormData();
-      form.set('messaging_product', 'whatsapp');
-      form.set('type', mimeType);
-      form.set('file', new Blob([new Uint8Array(buffer)], { type: mimeType }), filename);
-      const res = await fetch(`https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/media`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${cfg.accessToken}` },
-        body: form
-      });
-      const out: any = await res.json().catch(() => ({}));
-      if (!res.ok || !out?.id) {
-        this.logger.warn(`Could not upload a picture to WhatsApp (it will be sent as a link instead): ${JSON.stringify(out)}`);
-        this.credentials?.noteSendResult(out);
-        return null;
-      }
-      this.credentials?.noteSendResult(null);
-      return String(out.id);
-    } catch (err: any) {
-      this.logger.warn(`Error uploading a picture to WhatsApp: ${err?.message || err}`);
+    const form = new FormData();
+    form.set('messaging_product', 'whatsapp');
+    form.set('type', mimeType);
+    form.set('file', new Blob([new Uint8Array(buffer)], { type: mimeType }), filename);
+    const out = await this.metaPost('media', { form }, { timeoutMs: META_UPLOAD_TIMEOUT_MS });
+    if (!out) return null;
+    if (!out.ok || !out.body?.id) {
+      this.logger.warn(`Could not upload a picture to WhatsApp (it will be sent as a link instead): ${JSON.stringify(out.body)}`);
       return null;
     }
+    return String(out.body.id);
+  }
+
+  /** Media ids of pictures uploaded recently, by content (so a fallback or a repeat never uploads the same bytes again). */
+  private readonly mediaIds = new Map<string, { id: string; at: number }>();
+
+  /**
+   * Uploads a picture (or reuses the id of the same bytes uploaded a moment ago). Null when there is nothing to upload
+   * (no bytes, too large for WhatsApp) or the upload failed: the caller then sends the picture's link.
+   */
+  private async uploadPicture(pic: OutgoingPicture): Promise<string | null> {
+    let buffer: Buffer | null;
+    try {
+      buffer = pic.buffer ?? (pic.filePath ? await fs.promises.readFile(pic.filePath) : null);
+    } catch (err: any) {
+      this.logger.warn(`Could not read the picture to upload (${err?.message || err}); using its link.`);
+      return null;
+    }
+    if (!buffer || buffer.length === 0 || buffer.length > UPLOAD_MAX_BYTES) return null;
+    const mime = pic.mimeType || (pic.filePath && /\.png$/i.test(pic.filePath) ? 'image/png' : 'image/jpeg');
+    const cfg = await this.currentCredentials();
+    const key = `${cfg.phoneNumberId}:${mime}:${createHash('sha1').update(buffer).digest('base64')}`;
+    const hit = this.mediaIds.get(key);
+    if (hit && Date.now() - hit.at < MEDIA_ID_TTL_MS) return hit.id;
+    const id = await this.uploadMedia(buffer, mime, mime === 'image/png' ? 'picture.png' : 'picture.jpg');
+    if (id) {
+      this.mediaIds.set(key, { id, at: Date.now() });
+      if (this.mediaIds.size > MEDIA_ID_CACHE_MAX) this.mediaIds.delete(this.mediaIds.keys().next().value as string);
+    }
+    return id;
   }
 
   /**
@@ -253,61 +345,14 @@ export class WhatsAppService {
    * Only if that fails is it sent as a link to the same picture (which WhatsApp must then be able to download). Returns
    * false when neither worked.
    */
-  async sendPicture(to: string, pic: { buffer?: Buffer; filePath?: string; mimeType?: string; url: string }, caption?: string): Promise<boolean> {
-    try {
-      const buffer = pic.buffer ?? (pic.filePath ? await fs.promises.readFile(pic.filePath) : null);
-      if (buffer && buffer.length > 0 && buffer.length <= 5 * 1024 * 1024) {
-        const mime = pic.mimeType || (pic.filePath && /\.png$/i.test(pic.filePath) ? 'image/png' : 'image/jpeg');
-        const id = await this.uploadMedia(buffer, mime, mime === 'image/png' ? 'picture.png' : 'picture.jpg');
-        if (id && (await this.sendImageById(to, id, caption))) return true;
-      }
-    } catch (err: any) {
-      this.logger.warn(`Could not send the picture by upload (${err?.message || err}); trying its link.`);
-    }
+  async sendPicture(to: string, pic: OutgoingPicture, caption?: string): Promise<boolean> {
+    const id = await this.uploadPicture(pic);
+    if (id && (await this.sendImageById(to, id, caption))) return true;
     return this.sendImageMessage(to, pic.url, caption);
   }
 
   private async postImage(to: string, image: { link?: string; id?: string }, caption?: string): Promise<boolean> {
-    const cfg = await this.currentCredentials();
-    if (!cfg.accessToken || !cfg.phoneNumberId) {
-      this.logger.error('WhatsApp credentials missing in configuration');
-      return false;
-    }
-
-    try {
-      const url = `https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`;
-      const payload: any = {
-        messaging_product: 'whatsapp',
-        recipient_type: 'individual',
-        to,
-        type: 'image',
-        image: { ...image }
-      };
-      if (caption) {
-        payload.image.caption = caption;
-      }
-
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${cfg.accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload)
-      });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        this.logger.error(`Failed to send WhatsApp image: ${JSON.stringify(errJson)}`);
-        this.credentials?.noteSendResult(errJson);
-        return false;
-      }
-      this.credentials?.noteSendResult(null);
-      return true;
-    } catch (err: any) {
-      this.logger.error(`Error sending WhatsApp image: ${err?.message || err}`);
-      return false;
-    }
+    return this.sendMessage(to, { type: 'image', image: { ...image, ...(caption ? { caption } : {}) } }, 'image');
   }
 
   /**
@@ -315,39 +360,21 @@ export class WhatsAppService {
    * Returns false when it could not be sent, so the caller can ask in plain text instead.
    */
   async sendListMessage(to: string, body: string, buttonText: string, rows: Array<{ id: string; title: string; description?: string }>): Promise<boolean> {
-    const cfg = await this.currentCredentials();
-    if (!cfg.accessToken || !cfg.phoneNumberId) return false;
-    try {
-      const res = await fetch(`https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${cfg.accessToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          recipient_type: 'individual',
-          to,
-          type: 'interactive',
-          interactive: {
-            type: 'list',
-            body: { text: body.slice(0, 1024) },
-            action: {
-              button: buttonText.slice(0, 20),
-              sections: [{ title: 'Choose one', rows: rows.slice(0, 10).map(r => ({ id: r.id.slice(0, 200), title: r.title.slice(0, 24), ...(r.description ? { description: r.description.slice(0, 72) } : {}) })) }]
-            }
+    return this.sendMessage(
+      to,
+      {
+        type: 'interactive',
+        interactive: {
+          type: 'list',
+          body: { text: body.slice(0, INTERACTIVE_BODY_MAX) },
+          action: {
+            button: buttonText.slice(0, 20),
+            sections: [{ title: 'Choose one', rows: rows.slice(0, 10).map(r => ({ id: r.id.slice(0, 200), title: r.title.slice(0, 24), ...(r.description ? { description: r.description.slice(0, 72) } : {}) })) }]
           }
-        })
-      });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        this.logger.warn(`Could not send a WhatsApp list message (asking in plain text instead): ${JSON.stringify(errJson)}`);
-        this.credentials?.noteSendResult(errJson);
-        return false;
-      }
-      this.credentials?.noteSendResult(null);
-      return true;
-    } catch (err: any) {
-      this.logger.warn(`Error sending a WhatsApp list message: ${err?.message || err}`);
-      return false;
-    }
+        }
+      },
+      'list message (asking in plain text instead)'
+    );
   }
 
   /** Verifies and converts the bytes (HEIC/PDF -> image), then stores them for the pipeline. */
@@ -369,27 +396,26 @@ export class WhatsAppService {
     if (!/^\d{1,40}$/.test(String(mediaId))) {
       throw new Error('Invalid WhatsApp media id');
     }
-    // Step 1: Query media URL
-    const metaRes = await fetch(`https://graph.facebook.com/${cfg.apiVersion}/${mediaId}`, {
-      headers: { Authorization: `Bearer ${cfg.accessToken}` }
-    });
-    if (!metaRes.ok) {
-      const err = await metaRes.text();
-      try { this.credentials?.noteSendResult(JSON.parse(err)); } catch { /* not JSON */ }
-      throw new Error(`Failed to query WhatsApp media: ${err}`);
+    // Step 1: Query media URL (a GET: safe to retry)
+    const meta = await this.metaFetch(`https://graph.facebook.com/${cfg.apiVersion}/${mediaId}`, { headers: { Authorization: `Bearer ${cfg.accessToken}` } });
+    if (!meta.ok) {
+      if (meta.status !== 0) this.credentials?.noteSendResult(meta.body);
+      throw new Error(`Failed to query WhatsApp media: ${JSON.stringify(meta.body)}`);
     }
-    const metaJson = await metaRes.json();
+    const metaJson = meta.body;
     const mediaUrl = metaJson.url;
+    if (!mediaUrl) throw new Error('WhatsApp did not say where to download the file');
     if (Number(metaJson.file_size) > MAX_CONVERT_INPUT_BYTES) {
       throw new Error(`File is too large (${(Number(metaJson.file_size) / 1048576).toFixed(0)} MB; limit ${MAX_CONVERT_INPUT_BYTES / 1048576} MB)`);
     }
 
-    // Step 2: Download the binary file using access token
+    // Step 2: Download the binary file using access token (bounded: a stalled download would hold the person's line)
     const fileRes = await fetch(mediaUrl, {
       headers: {
         'Authorization': `Bearer ${cfg.accessToken}`,
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
-      }
+      },
+      signal: AbortSignal.timeout(META_DOWNLOAD_TIMEOUT_MS)
     });
     if (!fileRes.ok) {
       throw new Error(`Failed to download WhatsApp media bytes: HTTP ${fileRes.status}`);
@@ -571,15 +597,10 @@ export class WhatsAppService {
   private async markReadTyping(messageId: string | undefined): Promise<void> {
     if (!messageId) return;
     try {
-      const cfg = await this.currentCredentials();
-      if (!cfg.accessToken || !cfg.phoneNumberId) return;
-      await fetch(`https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${cfg.accessToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messaging_product: 'whatsapp', status: 'read', message_id: messageId, typing_indicator: { type: 'text' } })
-      });
+      // a courtesy: one quick try, never a retry and never a failure
+      await this.metaPost('messages', { json: { messaging_product: 'whatsapp', status: 'read', message_id: messageId, typing_indicator: { type: 'text' } } }, { timeoutMs: 5_000, retries: 0 });
     } catch {
-      /* a courtesy: never worth a failure */
+      /* never worth a failure */
     }
   }
 
@@ -688,226 +709,15 @@ export class WhatsAppService {
       const reply = message.interactive?.list_reply || message.interactive?.button_reply;
       const id = reply?.id ? String(reply.id) : '';
       if (/^(pub|pl|no):/.test(id)) await this.answerReviewButton(session, from, id);
+      else if (id.startsWith('cmd:')) await this.answerTap(session, from, id);
       else if (session.state === 'AWAITING_FRAMING' && id) await this.answerFraming(session, from, id);
+      else if (id) await this.staleTap(session, from); // a tap on a question that is closed: never silence
       return;
     }
 
-    // Handle Text Commands
+    // Typed words (a tapped button stands for the same words and goes the same way)
     if (type === 'text') {
-      const text = (message.text?.body || '').trim();
-      const lower = text.toLowerCase();
-
-      // The new punchline for a finished meme (after "Change punchline"): whatever is typed next is the punchline, even a word
-      // the bot also uses ("hello"). Only the ways out (reset, status, cancel) keep their meaning.
-      if (session.state === 'AWAITING_NEW_PUNCHLINE' && !['reset', 'clear', 'new', 'discard', 'status', 'cancel'].includes(lower)) {
-        await this.applyNewPunchline(session, from, text);
-        return;
-      }
-
-      // Command: HELP / MENU
-      if (['hi', 'hello', 'help', 'menu', 'start'].includes(lower)) {
-        await this.sendTextMessage(
-          from,
-          `🎭 *Meme Engine WhatsApp Bot*\n\n` +
-          `To create and publish a meme:\n` +
-          `1️⃣ Send the *Reference Meme* screenshot\n` +
-          `2️⃣ Send the *Reaction Image* — or send *Library* to pick one of your saved reactions (folders like Shocking, Sad, Praise)\n` +
-          `3️⃣ If the reaction picture has stacked frames I will ask which frame to use\n` +
-          `4️⃣ Send the *Punchline Text*\n\n` +
-          `Or send *Manual* to build a meme from your own images and text.\n\n` +
-          `📎 *Best quality:* send pictures as a *Document* (📎 → Document): JPG, PNG, WebP, HEIC or PDF. ` +
-          `You can also paste a direct image link.\n\n` +
-          `📐 *Layouts:* send *Layouts* to see your saved meme layouts, or *New layout* to teach me one from an example meme.\n\n` +
-          `Under a finished meme: tap *Publish*, *Change punchline* or *Discard*.\n\n` +
-          `Commands:\n` +
-          `• *Approve* — Publish pending meme to Instagram (@kanyaraasi_memes)\n` +
-          `• *Caption: your text* — Use your own Instagram caption\n` +
-          `• *Retry* — Run the last meme again if it failed\n` +
-          `• *Reset* — Clear current draft and start fresh\n` +
-          `• *Status* — Check current state
-
-` +
-          `🔐 *Studio sign-in:* send the code shown on the studio's sign-in page. *Sign out everywhere* ends every studio sign-in at once.`
-        );
-        return;
-      }
-
-      // "Cancel" while typing a new punchline only goes back to the meme; it does not throw the meme away
-      if (session.state === 'AWAITING_NEW_PUNCHLINE' && lower === 'cancel') {
-        session.state = 'AWAITING_APPROVAL';
-        await session.save();
-        await this.sendTextMessage(from, '👍 Kept the punchline as it was.');
-        await this.sendReviewActions(session, from);
-        return;
-      }
-
-      // Command: RESET / CANCEL / DISCARD (a meme still being made is dropped, not delivered into the fresh chat)
-      if (['reset', 'cancel', 'clear', 'new', 'discard'].includes(lower)) {
-        const wasMaking = this.runs.has(from);
-        this.cancelRun(from);
-        await this.resetSession(session);
-        await this.sendTextMessage(
-          from,
-          wasMaking
-            ? '🧹 Stopped. The meme being made is dropped. Send a *reference meme screenshot* to start fresh.'
-            : '🧹 Session cleared! Send a *reference meme screenshot* to start fresh.'
-        );
-        return;
-      }
-
-      // Command: STATUS
-      if (lower === 'status') {
-        const run = this.runs.get(from);
-        const secs = run ? Math.round((Date.now() - run.startedAt) / 1000) : 0;
-        await this.sendTextMessage(
-          from,
-          `📊 *${STATE_WORDS[session.state] || 'Working'}*${run ? ` (${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} so far, ${run.stage})` : ''}\n` +
-          `Reference Image: ${session.referenceImagePath ? '✅ Ready' : '❌ Not set'}\n` +
-          `Reaction Image: ${session.reactionImagePath ? `✅ Ready${session.reactionLibraryId ? ' (from your library)' : ''}` : '❌ Not set'}\n` +
-          (session.reactionFraming ? `Framing: ${describeFraming(session.reactionFraming as ReactionFraming)}\n` : '') +
-          `Punchline: ${session.punchline ? `"${session.punchline}"` : '❌ Not set'}`
-        );
-        return;
-      }
-
-
-      // Reaction library and the "which frame?" question
-      if (await this.handleReactionFlowText(session, from, text, lower)) return;
-
-      // Layout library: list / add / name / delete saved layouts (and the naming step after learning one)
-      if (await this.handleLayoutCommand(session, from, text, lower)) return;
-
-      // After a failure or a restart: "Retry" runs it again; any other text is taken as a new punchline
-      if (session.state === 'AWAITING_RETRY' && text) {
-        if (lower === 'retry' || lower === 'try again') {
-          await this.runAgain(session, from);
-          return;
-        }
-        session.punchline = text;
-        await this.runAgain(session, from);
-        return;
-      }
-
-      // Command: APPROVE / PUBLISH. Only these words publish: a casual "ok" or "yes" must never post publicly.
-      if (!this.isManualState(session) && ['approve', 'approved', 'publish'].includes(lower)) {
-        if (session.state === 'AWAITING_APPROVAL' && session.lastGeneratedMemeId) {
-          await this.publishCurrent(session, from);
-        } else {
-          await this.sendTextMessage(from, '⚠️ No meme is currently waiting for approval. Send a *reference meme screenshot* to create one!');
-        }
-        return;
-      }
-
-      // A casual "ok"/"yes"/"👍" under a finished meme: remind how to publish instead of publishing
-      if (session.state === 'AWAITING_APPROVAL' && ['ok', 'okay', 'yes', 'y', 'yep', 'sure', '👍'].includes(lower)) {
-        await this.sendTextMessage(from, '👍 To post it to Instagram, tap *Publish* (or send *Approve*). I will not post anything unless you do.');
-        await this.sendReviewActions(session, from);
-        return;
-      }
-
-      // Your own Instagram caption for the meme waiting for approval: "Caption: text"
-      if (session.state === 'AWAITING_APPROVAL' && /^caption\s*[:\-]/i.test(text)) {
-        const own = text.replace(/^caption\s*[:\-]\s*/i, '').trim();
-        if (!own) {
-          await this.sendTextMessage(from, 'Send it like this: *Caption: your text*');
-          return;
-        }
-        session.lastGeneratedCaption = own.slice(0, 2200);
-        await session.save();
-        await this.sendTextMessage(from, '✅ Caption saved. It will be used when you publish.');
-        await this.sendReviewActions(session, from);
-        return;
-      }
-
-      // Command: FIT / FILL toggle in review mode for manual memes
-      if (session.state === 'AWAITING_APPROVAL' && session.mode === 'manual' && session.manualSubjects?.length) {
-        if (['fit', 'contain', 'nocrop', 'no crop'].includes(lower)) {
-          session.manualSubjectFit = 'contain';
-          await session.save();
-          await this.sendTextMessage(from, '🔄 Re-rendering with *Fit Whole Image (No Crop)*...');
-          await this.generateManualMeme(session, from);
-          return;
-        }
-        if (['fill', 'cover', 'crop'].includes(lower)) {
-          session.manualSubjectFit = 'cover';
-          await session.save();
-          await this.sendTextMessage(from, '🔄 Re-rendering with *Fill & Crop*...');
-          await this.generateManualMeme(session, from);
-          return;
-        }
-      }
-
-      // Command: REPLACE / SWAP guidance in review mode
-      if (session.state === 'AWAITING_APPROVAL' && ['replace', 'swap', 'change image', 'replace image', 'replace reaction'].includes(lower)) {
-        await this.sendTextMessage(
-          from,
-          `🔄 *How to replace an image:*\n\n` +
-          `• Send a new photo (or link) to replace the subject image (Slot 1)\n` +
-          `• For multi-image memes, send photo with caption *replace 2* or *replace 3*\n` +
-          `• To replace the reaction photo, send photo with caption *replace reaction*\n` +
-          (session.mode === 'manual' ? `• Or reply *Fit* / *Fill* to toggle image cropping without replacing\n` : '') +
-          `\nSend your photo now, or reply *Approve* to publish!`
-        );
-        return;
-      }
-
-      // A pasted link counts as a picture whenever the bot is waiting for one; extra words become the caption/label
-      const link = this.extractUrl(text);
-      if (link) {
-        const wantsReplace = session.state === 'AWAITING_APPROVAL' && (lower.includes('replace') || lower.includes('swap') || /\.(jpe?g|png|webp)($|\?)/i.test(link));
-        if (this.expectsImage(session) || wantsReplace) {
-          await this.receiveImage(session, from, { url: link }, text.replace(link, '').trim(), false);
-          return;
-        }
-      }
-
-      if (session.state === 'AWAITING_SLOT_IMAGE') {
-        await this.askForSlotImage(session, from, true);
-        return;
-      }
-
-      // Manual (own edit) flow: start, then route every text message while it is in progress
-      if (['manual', 'custom', 'own'].includes(lower)) {
-        if (session.state === 'AWAITING_APPROVAL' || session.state === 'GENERATING') {
-          await this.sendTextMessage(from, '\u26a0\ufe0f Finish or *Reset* the current meme first.');
-          return;
-        }
-        await this.resetSession(session);
-        session.mode = 'manual';
-        session.state = 'MANUAL_TYPE';
-        await session.save();
-        await this.sendTextMessage(from, this.manualTypePrompt(await this.formats.list()));
-        return;
-      }
-      if (this.isManualState(session)) {
-        await this.handleManualText(session, from, text);
-        return;
-      }
-
-      // When waiting for punchline text
-      if (session.state === 'AWAITING_PUNCHLINE') {
-        session.punchline = text;
-        session.state = 'GENERATING';
-        await session.save();
-
-        await this.sendTextMessage(from, GENERATING_VIRAL_TEXT);
-        await this.generateAndSendMeme(session, from);
-        return;
-      }
-
-      // If text sent in IDLE or AWAITING_REACTION without an image
-      if (session.state === 'IDLE') {
-        await this.sendTextMessage(from, '📸 Please send a *reference meme screenshot* first to start generating!');
-        return;
-      }
-
-      if (session.state === 'AWAITING_REACTION') {
-        await this.sendTextMessage(from, '🎭 Please send the *reaction image* (e.g. Brahmanandam, Pawan Kalyan, etc.) to continue.' + (await this.libraryHint()));
-        return;
-      }
-
-      // Anything else is a state this text has no meaning in (a meme being made, one waiting for approval...): never silence
-      await this.nudge(session, from);
+      await this.handleText(session, from, String(message.text?.body || ''));
       return;
     }
 
@@ -922,6 +732,224 @@ export class WhatsAppService {
     if (['audio', 'voice', 'video', 'sticker', 'location', 'contacts'].includes(type)) {
       await this.sendTextMessage(from, '🙂 I can only work with *pictures* and *text*. Send a picture (best as a Document 📎), or *Help* to see what I can do.');
     }
+  }
+
+  /** A typed message (or the words a tapped button stands for), read in the light of where the chat is. */
+  private async handleText(session: WhatsAppSessionDocument, from: string, raw: string): Promise<void> {
+    const text = raw.trim();
+    const lower = text.toLowerCase();
+
+    // The new punchline for a finished meme (after "Change punchline"): whatever is typed next is the punchline, even a word
+    // the bot also uses ("hello"). Only the ways out (reset, status, cancel) keep their meaning.
+    if (session.state === 'AWAITING_NEW_PUNCHLINE' && !['reset', 'clear', 'new', 'discard', 'status', 'cancel'].includes(lower)) {
+      await this.applyNewPunchline(session, from, text);
+      return;
+    }
+
+    // Command: HELP / MENU
+    if (['hi', 'hello', 'help', 'menu', 'start'].includes(lower)) {
+      await this.sendTextMessage(
+        from,
+        `🎭 *Meme Engine WhatsApp Bot*\n\n` +
+        `To create and publish a meme:\n` +
+        `1️⃣ Send the *Reference Meme* screenshot\n` +
+        `2️⃣ Send the *Reaction Image* — or send *Library* to pick one of your saved reactions (folders like Shocking, Sad, Praise)\n` +
+        `3️⃣ If the reaction picture has stacked frames I will ask which frame to use\n` +
+        `4️⃣ Send the *Punchline Text*\n\n` +
+        `Or send *Manual* to build a meme from your own images and text.\n\n` +
+        `📎 *Best quality:* send pictures as a *Document* (📎 → Document): JPG, PNG, WebP, HEIC or PDF. ` +
+        `You can also paste a direct image link.\n\n` +
+        `📐 *Layouts:* send *Layouts* to see your saved meme layouts, or *New layout* to teach me one from an example meme.\n\n` +
+        `Under a finished meme: tap *Publish*, *Change punchline* or *Discard*.\n\n` +
+        `Commands:\n` +
+        `• *Approve* — Publish pending meme to Instagram (@kanyaraasi_memes)\n` +
+        `• *Caption: your text* — Use your own Instagram caption\n` +
+        `• *Retry* — Run the last meme again if it failed\n` +
+        `• *Reset* — Clear current draft and start fresh\n` +
+        `• *Status* — Check current state
+
+` +
+        `🔐 *Studio sign-in:* send the code shown on the studio's sign-in page. *Sign out everywhere* ends every studio sign-in at once.`
+      );
+      return;
+    }
+
+    // "Cancel" while typing a new punchline only goes back to the meme; it does not throw the meme away
+    if (session.state === 'AWAITING_NEW_PUNCHLINE' && lower === 'cancel') {
+      session.state = 'AWAITING_APPROVAL';
+      await session.save();
+      await this.sendTextMessage(from, '👍 Kept the punchline as it was.');
+      await this.sendReviewActions(session, from);
+      return;
+    }
+
+    // Command: RESET / CANCEL / DISCARD (a meme still being made is dropped, not delivered into the fresh chat)
+    if (['reset', 'cancel', 'clear', 'new', 'discard'].includes(lower)) {
+      const wasMaking = this.runs.has(from);
+      this.cancelRun(from);
+      await this.resetSession(session);
+      await this.sendTextMessage(
+        from,
+        wasMaking
+          ? '🧹 Stopped. The meme being made is dropped. Send a *reference meme screenshot* to start fresh.'
+          : '🧹 Session cleared! Send a *reference meme screenshot* to start fresh.'
+      );
+      return;
+    }
+
+    // Command: STATUS
+    if (lower === 'status') {
+      const run = this.runs.get(from);
+      const secs = run ? Math.round((Date.now() - run.startedAt) / 1000) : 0;
+      await this.sendTextMessage(
+        from,
+        `📊 *${STATE_WORDS[session.state] || 'Working'}*${run ? ` (${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} so far, ${run.stage})` : ''}\n` +
+        `Reference Image: ${session.referenceImagePath ? '✅ Ready' : '❌ Not set'}\n` +
+        `Reaction Image: ${session.reactionImagePath ? `✅ Ready${session.reactionLibraryId ? ' (from your library)' : ''}` : '❌ Not set'}\n` +
+        (session.reactionFraming ? `Framing: ${describeFraming(session.reactionFraming as ReactionFraming)}\n` : '') +
+        `Punchline: ${session.punchline ? `"${session.punchline}"` : '❌ Not set'}`
+      );
+      return;
+    }
+
+
+    // Reaction library and the "which frame?" question
+    if (await this.handleReactionFlowText(session, from, text, lower)) return;
+
+    // Layout library: list / add / name / delete saved layouts (and the naming step after learning one)
+    if (await this.handleLayoutCommand(session, from, text, lower)) return;
+
+    // After a failure or a restart: "Retry" runs it again; any other text is taken as a new punchline
+    if (session.state === 'AWAITING_RETRY' && text) {
+      if (lower === 'retry' || lower === 'try again') {
+        await this.runAgain(session, from);
+        return;
+      }
+      session.punchline = text;
+      await this.runAgain(session, from);
+      return;
+    }
+
+    // Command: APPROVE / PUBLISH. Only these words publish: a casual "ok" or "yes" must never post publicly.
+    if (!this.isManualState(session) && ['approve', 'approved', 'publish'].includes(lower)) {
+      if (session.state === 'AWAITING_APPROVAL' && session.lastGeneratedMemeId) {
+        await this.publishCurrent(session, from);
+      } else {
+        await this.sendTextMessage(from, '⚠️ No meme is currently waiting for approval. Send a *reference meme screenshot* to create one!');
+      }
+      return;
+    }
+
+    // A casual "ok"/"yes"/"👍" under a finished meme: remind how to publish instead of publishing
+    if (session.state === 'AWAITING_APPROVAL' && ['ok', 'okay', 'yes', 'y', 'yep', 'sure', '👍'].includes(lower)) {
+      await this.sendTextMessage(from, '👍 To post it to Instagram, tap *Publish* (or send *Approve*). I will not post anything unless you do.');
+      await this.sendReviewActions(session, from);
+      return;
+    }
+
+    // Your own Instagram caption for the meme waiting for approval: "Caption: text"
+    if (session.state === 'AWAITING_APPROVAL' && /^caption\s*[:\-]/i.test(text)) {
+      const own = text.replace(/^caption\s*[:\-]\s*/i, '').trim();
+      if (!own) {
+        await this.sendTextMessage(from, 'Send it like this: *Caption: your text*');
+        return;
+      }
+      session.lastGeneratedCaption = own.slice(0, 2200);
+      await session.save();
+      await this.sendTextMessage(from, '✅ Caption saved. It will be used when you publish.');
+      await this.sendReviewActions(session, from);
+      return;
+    }
+
+    // Command: FIT / FILL toggle in review mode for manual memes
+    if (session.state === 'AWAITING_APPROVAL' && session.mode === 'manual' && session.manualSubjects?.length) {
+      if (['fit', 'contain', 'nocrop', 'no crop'].includes(lower)) {
+        session.manualSubjectFit = 'contain';
+        await session.save();
+        await this.sendTextMessage(from, '🔄 Re-rendering with *Fit Whole Image (No Crop)*...');
+        await this.generateManualMeme(session, from);
+        return;
+      }
+      if (['fill', 'cover', 'crop'].includes(lower)) {
+        session.manualSubjectFit = 'cover';
+        await session.save();
+        await this.sendTextMessage(from, '🔄 Re-rendering with *Fill & Crop*...');
+        await this.generateManualMeme(session, from);
+        return;
+      }
+    }
+
+    // Command: REPLACE / SWAP guidance in review mode
+    if (session.state === 'AWAITING_APPROVAL' && ['replace', 'swap', 'change image', 'replace image', 'replace reaction'].includes(lower)) {
+      await this.sendTextMessage(
+        from,
+        `🔄 *How to replace an image:*\n\n` +
+        `• Send a new photo (or link) to replace the subject image (Slot 1)\n` +
+        `• For multi-image memes, send photo with caption *replace 2* or *replace 3*\n` +
+        `• To replace the reaction photo, send photo with caption *replace reaction*\n` +
+        (session.mode === 'manual' ? `• Or reply *Fit* / *Fill* to toggle image cropping without replacing\n` : '') +
+        `\nSend your photo now, or reply *Approve* to publish!`
+      );
+      return;
+    }
+
+    // A pasted link counts as a picture whenever the bot is waiting for one; extra words become the caption/label
+    const link = this.extractUrl(text);
+    if (link) {
+      const wantsReplace = session.state === 'AWAITING_APPROVAL' && (lower.includes('replace') || lower.includes('swap') || /\.(jpe?g|png|webp)($|\?)/i.test(link));
+      if (this.expectsImage(session) || wantsReplace) {
+        await this.receiveImage(session, from, { url: link }, text.replace(link, '').trim(), false);
+        return;
+      }
+    }
+
+    if (session.state === 'AWAITING_SLOT_IMAGE') {
+      await this.askForSlotImage(session, from, true);
+      return;
+    }
+
+    // Manual (own edit) flow: start, then route every text message while it is in progress
+    if (['manual', 'custom', 'own'].includes(lower)) {
+      if (session.state === 'AWAITING_APPROVAL' || session.state === 'GENERATING') {
+        await this.sendTextMessage(from, '\u26a0\ufe0f Finish or *Reset* the current meme first.');
+        return;
+      }
+      await this.resetSession(session);
+      session.mode = 'manual';
+      session.state = 'MANUAL_TYPE';
+      await session.save();
+      await this.askManualType(session, from);
+      return;
+    }
+    if (this.isManualState(session)) {
+      await this.handleManualText(session, from, text);
+      return;
+    }
+
+    // When waiting for punchline text
+    if (session.state === 'AWAITING_PUNCHLINE') {
+      session.punchline = text;
+      session.state = 'GENERATING';
+      await session.save();
+
+      await this.sendTextMessage(from, GENERATING_VIRAL_TEXT);
+      await this.generateAndSendMeme(session, from);
+      return;
+    }
+
+    // If text sent in IDLE or AWAITING_REACTION without an image
+    if (session.state === 'IDLE') {
+      await this.sendTextMessage(from, '📸 Please send a *reference meme screenshot* first to start generating!');
+      return;
+    }
+
+    if (session.state === 'AWAITING_REACTION') {
+      await this.sendTextMessage(from, '🎭 Please send the *reaction image* (e.g. Brahmanandam, Pawan Kalyan, etc.) to continue.' + (await this.libraryHint()));
+      return;
+    }
+
+    // Anything else is a state this text has no meaning in (a meme being made, one waiting for approval...): never silence
+    await this.nudge(session, from);
   }
 
   /**
@@ -944,7 +972,7 @@ export class WhatsAppService {
         await this.sendReviewActions(session, from);
         return;
       case 'AWAITING_RETRY':
-        await this.sendTextMessage(from, 'Send *Retry* to make it again, a new *punchline* to try it with that, or *Reset* to start over.');
+        await this.offerRetry(session, from, '🔁 The last meme did not get made.');
         return;
       default:
         await this.sendTextMessage(from, `🤔 I did not understand that. ${STATE_WORDS[session.state] || 'Send *Help* to see what I can do'} — send *Help* for the steps, or *Reset* to start over.`);
@@ -961,12 +989,26 @@ export class WhatsAppService {
     if (complete) {
       session.state = 'AWAITING_RETRY';
       await session.save();
-      await this.sendTextMessage(from, '⚠️ I lost track of the meme I was making (the server restarted). Your pictures and punchline are still here.\nSend *Retry* to make it again, or *Reset* to start over.');
+      await this.offerRetry(session, from, '⚠️ I lost track of the meme I was making (the server restarted). Your pictures and punchline are still here.');
       return true;
     }
     await this.resetSession(session);
     await this.sendTextMessage(from, '⚠️ I lost track of what we were doing (the server restarted). Send a *reference meme screenshot* to start again.');
     return false;
+  }
+
+  /** The way on after a failure or a restart (the session is AWAITING_RETRY): Retry / Start over, tappable. */
+  private async offerRetry(session: WhatsAppSessionDocument, to: string, lead: string): Promise<void> {
+    await this.ask(session, to, `${lead}\n\nSend *Retry* to try again, a new *punchline* to try it with that, or *Reset* to start over.`, [
+      { word: 'retry', title: '🔁 Retry' },
+      { word: 'reset', title: '🧹 Start over' }
+    ]);
+  }
+
+  /** An error, short enough to show in a chat message (a pipeline error can carry a whole report). */
+  private clipError(err: any): string {
+    const msg = String(err?.message || err?.response?.message || 'Internal processing error');
+    return msg.length > 400 ? `${msg.slice(0, 399)}…` : msg;
   }
 
   /** "Retry" (or a new punchline) after a failure or a restart: the same inputs, run again. */
@@ -1029,6 +1071,19 @@ export class WhatsAppService {
         await this.sendTextMessage(from, `📄 Using page 1 of your PDF (${downloaded.width}x${downloaded.height}px).`);
       }
 
+      // A picture sent while the frame question or the library is open is a new reaction picture: carry on from there
+      // (for a reaction swap on a finished meme, back to that meme with the new picture as its reaction)
+      if (session.state === 'AWAITING_FRAMING') {
+        if (session.framingNext === 'swap') {
+          session.state = 'AWAITING_APPROVAL';
+          caption = `reaction ${caption}`.trim();
+        } else {
+          session.state = session.framingNext === 'manual' ? 'MANUAL_REACTION' : 'AWAITING_REACTION';
+        }
+      } else if (session.state === 'LIBRARY_FOLDERS' || session.state === 'LIBRARY_PICK') {
+        session.state = (session.libraryBack as any) || 'AWAITING_REACTION';
+      }
+
       if (session.state === 'AWAITING_APPROVAL') {
         await this.handleReplacementImage(session, from, downloaded, caption);
         return;
@@ -1042,10 +1097,6 @@ export class WhatsAppService {
           `For full quality send pictures as a *Document* (📎 → Document) or paste a direct image link.`
         );
       }
-
-      // A picture sent while the library or the frame question is open is a new reaction picture: carry on from there
-      if (session.state === 'AWAITING_FRAMING') session.state = session.framingNext === 'manual' ? 'MANUAL_REACTION' : 'AWAITING_REACTION';
-      else if (session.state === 'LIBRARY_FOLDERS' || session.state === 'LIBRARY_PICK') session.state = (session.libraryBack as any) || 'AWAITING_REACTION';
 
       if (session.state === 'LAYOUT_EXAMPLE') {
         await this.handleLayoutExample(session, from, downloaded, caption);
@@ -1070,27 +1121,18 @@ export class WhatsAppService {
         session.referenceImagePath = downloaded.filePath;
         session.referenceMimeType = downloaded.mimeType;
 
-        // If user also attached a punchline caption to the image
-        if (caption) {
-          session.punchline = caption;
-          session.state = 'AWAITING_REACTION';
-          await session.save();
-
-          await this.sendTextMessage(
-            from,
-            `📸 *Reference meme received!* (Caption: "${caption}")\n\n` +
-            `Now please send the *Reaction Image* (e.g. reacting actor/character photo).` + (await this.libraryHint())
-          );
-        } else {
-          session.state = 'AWAITING_REACTION';
-          await session.save();
-
-          await this.sendTextMessage(
-            from,
-            `📸 *Reference meme received!*\n\n` +
-            `Now please send the *Reaction Image* (e.g. Brahmanandam, Pawan Kalyan photo).` + (await this.libraryHint())
-          );
-        }
+        // A caption on the reference is the punchline
+        if (caption) session.punchline = caption;
+        session.state = 'AWAITING_REACTION';
+        await session.save();
+        const hint = await this.libraryHint();
+        await this.ask(
+          session,
+          from,
+          `📸 *Reference meme received!*${caption ? ` (Caption: "${caption}")` : ''}\n\n` +
+          `Now please send the *Reaction Image* (e.g. Brahmanandam, Pawan Kalyan photo).` + hint,
+          hint ? [{ word: 'library', title: '🗂️ Library' }] : []
+        );
         return;
       }
 
@@ -1142,8 +1184,8 @@ export class WhatsAppService {
         session.reactionLibraryId = null;
         session.reactionFraming = null;
         await session.save();
-        await this.sendTextMessage(from, '🔄 Replacing reaction image and re-rendering meme...');
-        await this.generateManualMeme(session, from);
+        // the same way as any reaction picture: a stacked one asks which frame first, then the meme is made again
+        await this.afterReaction(session, from, 'manual', {});
         return;
       }
 
@@ -1181,10 +1223,9 @@ export class WhatsAppService {
       session.reactionMimeType = downloaded.mimeType;
       session.reactionLibraryId = null;
       session.reactionFraming = null;
-      session.state = 'GENERATING';
       await session.save();
-      await this.sendTextMessage(from, '🔄 Replacing reaction image and re-adapting meme...');
-      await this.generateAndSendMeme(session, from);
+      // Only the reaction panel of this meme changes (seconds, not a new pipeline run); a stacked picture asks its frame first
+      await this.afterReaction(session, from, session.lastGeneratedMemeId ? 'swap' : 'viral', {});
       return;
     }
 
@@ -1300,17 +1341,13 @@ export class WhatsAppService {
         return;
       }
       this.logger.error(`Error in WhatsApp meme generation: ${err?.message || err}`);
-      // every input is kept: "Retry" runs it again, a new punchline text runs it with that punchline
-      session.viralDraftId = null;
-      session.viralOverrides = [];
+      // Every input is kept: "Retry" runs it again, a new punchline text runs it with that punchline. The analysis of the
+      // reference (the pipeline keeps it after a failure) and the pictures the person sent for slots are kept too, so a
+      // retry neither reads the screenshot again nor asks for those pictures twice.
       session.viralMissing = [];
       session.state = 'AWAITING_RETRY';
       await session.save();
-      await this.sendTextMessage(
-        to,
-        `❌ *I could not make that meme:*\n${err?.message || 'Internal processing error'}\n\n` +
-        `Your pictures and punchline are saved. Send *Retry* to try again, a new *punchline* to try it with that, or *Reset* to start over.`
-      );
+      await this.offerRetry(session, to, `❌ *I could not make that meme:*\n${this.clipError(err)}\n\nYour pictures and punchline are saved.`);
     } finally {
       stopWatching();
       this.endRun(to, run);
@@ -1364,7 +1401,9 @@ export class WhatsAppService {
 
   /** Analyses the reference once and remembers its image slots (for the "send me a picture" questions). */
   private async analyzeReference(session: WhatsAppSessionDocument): Promise<void> {
-    const draft = await this.viralAdaptation.analyzeDraft(this.uploadOf(session.referenceImagePath as string, session.referenceMimeType));
+    // The screenshot stays the chat's: when the analysis expires (30 minutes) the pipeline must not delete it, or a later
+    // Retry, or a picture sent for a missing slot, would find the reference gone for good
+    const draft = await this.viralAdaptation.analyzeDraft(this.uploadOf(session.referenceImagePath as string, session.referenceMimeType), { keepFile: true });
     const previous = session.viralSlots?.length || 0;
     session.viralDraftId = draft.draftId;
     session.viralSlots = (draft.slots || []).map((s: any) => ({ slot: s.slot, label: s.label || undefined, subject: s.subject || undefined }));
@@ -1475,7 +1514,7 @@ export class WhatsAppService {
     }
     session.state = 'GENERATING';
     await session.save();
-    await this.sendTextMessage(from, `✅ Got it. Continuing with your picture... this takes about 30 seconds.`);
+    await this.sendTextMessage(from, `✅ Got it. Continuing with your picture — I will message you as I go.`);
     await this.generateAndSendMeme(session, from);
   }
 
@@ -1643,37 +1682,19 @@ export class WhatsAppService {
     buttons: { id: string; title: string }[],
     header?: { type: 'image'; image: { id?: string; link?: string } }
   ): Promise<boolean> {
-    const cfg = await this.currentCredentials();
-    if (!cfg.accessToken || !cfg.phoneNumberId) return false;
-    try {
-      const res = await fetch(`https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${cfg.accessToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          recipient_type: 'individual',
-          to,
-          type: 'interactive',
-          interactive: {
-            type: 'button',
-            ...(header ? { header } : {}),
-            body: { text: body.slice(0, 1024) },
-            action: { buttons: buttons.slice(0, 3).map(b => ({ type: 'reply', reply: { id: b.id.slice(0, 256), title: b.title.slice(0, 20) } })) }
-          }
-        })
-      });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        this.logger.warn(`Could not send WhatsApp buttons (using plain words instead): ${JSON.stringify(errJson)}`);
-        this.credentials?.noteSendResult(errJson);
-        return false;
-      }
-      this.credentials?.noteSendResult(null);
-      return true;
-    } catch (err: any) {
-      this.logger.warn(`Error sending WhatsApp buttons: ${err?.message || err}`);
-      return false;
-    }
+    return this.sendMessage(
+      to,
+      {
+        type: 'interactive',
+        interactive: {
+          type: 'button',
+          ...(header ? { header } : {}),
+          body: { text: body.slice(0, INTERACTIVE_BODY_MAX) },
+          action: { buttons: buttons.slice(0, 3).map(b => ({ type: 'reply', reply: { id: b.id.slice(0, 256), title: b.title.slice(0, 20) } })) }
+        }
+      },
+      'buttons (using plain words instead)'
+    );
   }
 
   /**
@@ -1681,50 +1702,48 @@ export class WhatsAppService {
    * the template's {{1}}, {{2}}... in order; `buttonPayloads` give its quick-reply buttons their payloads, in order.
    */
   async sendTemplateMessage(to: string, name: string, language: string, body: string[], buttonPayloads: string[] = []): Promise<boolean> {
-    const cfg = await this.currentCredentials();
-    if (!cfg.accessToken || !cfg.phoneNumberId) return false;
-    try {
-      const components: any[] = [];
-      if (body.length) components.push({ type: 'body', parameters: body.map(text => ({ type: 'text', text: String(text).slice(0, 300) })) });
-      buttonPayloads.forEach((payload, index) => components.push({ type: 'button', sub_type: 'quick_reply', index: String(index), parameters: [{ type: 'payload', payload: payload.slice(0, 256) }] }));
-      const res = await fetch(`https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${cfg.accessToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'template', template: { name, language: { code: language }, components } })
-      });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        this.logger.warn(`Could not send WhatsApp template "${name}": ${JSON.stringify(errJson)}`);
-        this.credentials?.noteSendResult(errJson);
-        return false;
-      }
-      this.credentials?.noteSendResult(null);
-      return true;
-    } catch (err: any) {
-      this.logger.warn(`Error sending WhatsApp template "${name}": ${err?.message || err}`);
-      return false;
-    }
+    const components: any[] = [];
+    if (body.length) components.push({ type: 'body', parameters: body.map(text => ({ type: 'text', text: String(text).slice(0, 300) })) });
+    buttonPayloads.forEach((payload, index) => components.push({ type: 'button', sub_type: 'quick_reply', index: String(index), parameters: [{ type: 'payload', payload: payload.slice(0, 256) }] }));
+    return this.sendMessage(to, { type: 'template', template: { name, language: { code: language }, components } }, `template "${name}"`);
   }
 
   /** A picture with buttons under it: uploaded to WhatsApp first (no public address needed), its link only if that fails. */
-  async sendImageWithButtons(
-    to: string,
-    pic: { buffer?: Buffer; filePath?: string; mimeType?: string; url: string },
-    body: string,
-    buttons: { id: string; title: string }[]
-  ): Promise<boolean> {
-    let image: { id?: string; link?: string } = { link: pic.url };
-    try {
-      const buffer = pic.buffer ?? (pic.filePath ? await fs.promises.readFile(pic.filePath) : null);
-      if (buffer && buffer.length > 0 && buffer.length <= 5 * 1024 * 1024) {
-        const mime = pic.mimeType || 'image/jpeg';
-        const id = await this.uploadMedia(buffer, mime, mime === 'image/png' ? 'picture.png' : 'picture.jpg');
-        if (id) image = { id };
-      }
-    } catch (err: any) {
-      this.logger.warn(`Could not upload the picture for the buttons message (${err?.message || err}); using its link.`);
+  async sendImageWithButtons(to: string, pic: OutgoingPicture, body: string, buttons: { id: string; title: string }[]): Promise<boolean> {
+    const id = await this.uploadPicture(pic);
+    return this.sendButtonsMessage(to, body, buttons, { type: 'image', image: id ? { id } : { link: pic.url } });
+  }
+
+  /**
+   * A question whose answers can be tapped. Each button means exactly the word it carries, as if it had been typed, and
+   * only in the step it was asked in (a tap on an old question is never applied to a newer one). Call it after the
+   * session is in that step. Plain text (which already says what to type) when buttons cannot be shown.
+   */
+  private async ask(session: WhatsAppSessionDocument, to: string, body: string, choices: Array<{ word: string; title: string }>): Promise<void> {
+    const fits = choices.length > 0 && body.length <= INTERACTIVE_BODY_MAX;
+    const sent = fits && (await this.sendButtonsMessage(to, body, choices.slice(0, 3).map(c => ({ id: this.tapId(session, c.word), title: c.title }))));
+    if (!sent) await this.sendTextMessage(to, body);
+  }
+
+  /** `cmd:<step>:<word>`: the word a tap stands for, and the step it belongs to. */
+  private tapId(session: WhatsAppSessionDocument, word: string): string {
+    return `cmd:${session.state}:${word}`;
+  }
+
+  /** The text of a tap on one of our own buttons or list rows: only in the step it was asked in, otherwise explained. */
+  private async answerTap(session: WhatsAppSessionDocument, from: string, id: string): Promise<void> {
+    const m = /^cmd:([A-Z_]+):(.+)$/s.exec(id);
+    if (!m || m[1] !== session.state) {
+      await this.staleTap(session, from);
+      return;
     }
-    return this.sendButtonsMessage(to, body, buttons, { type: 'image', image });
+    await this.handleText(session, from, m[2]);
+  }
+
+  /** A tap on a question that is no longer open (an older message): say so and where things stand; nothing changes. */
+  private async staleTap(session: WhatsAppSessionDocument, from: string): Promise<void> {
+    await this.sendTextMessage(from, `ℹ️ That button is from an earlier step, so I ignored it. Right now: *${STATE_WORDS[session.state] || 'ready'}*. Send *Status* for details.`);
+    if (session.state === 'AWAITING_APPROVAL') await this.sendReviewActions(session, from);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -1738,15 +1757,28 @@ export class WhatsAppService {
     return session.mode === 'manual' && typeof session.state === 'string' && session.state.startsWith('MANUAL_');
   }
 
+  /** What the built-in layouts are called, in MANUAL_TYPES order (a list row title holds 24 characters). */
+  private static readonly MANUAL_TYPE_TITLES = ['News / update (default)', 'Facts collage', 'Comparison', 'Movie update', 'Custom'];
+
+  /**
+   * The layout question: a tap list when the built-in and saved layouts fit WhatsApp's 10 rows (each row stands for its
+   * number, exactly as if typed), the numbered text otherwise or when a list cannot be sent.
+   */
+  private async askManualType(session: WhatsAppSessionDocument, from: string): Promise<void> {
+    const layouts = await this.formats.list();
+    const rows = [
+      ...WhatsAppService.MANUAL_TYPE_TITLES.map((title, i) => ({ id: this.tapId(session, String(i + 1)), title })),
+      ...layouts.map((l, i) => ({ id: this.tapId(session, String(WhatsAppService.MANUAL_TYPES.length + i + 1)), title: l.name || l.displayName, description: l.description }))
+    ];
+    const sent = rows.length <= 10 && (await this.sendListMessage(from, '✏️ *Manual meme*\n\nPick a layout. Send *skip* for the default; *Reset* cancels anytime.', 'Choose layout', rows));
+    if (!sent) await this.sendTextMessage(from, this.manualTypePrompt(layouts));
+  }
+
   private manualTypePrompt(layouts: FormatSummary[] = []): string {
     return (
       `✏️ *Manual meme*\n\n` +
       `Pick a layout (send the number):\n` +
-      `1️⃣ News / update (default)\n` +
-      `2️⃣ Facts collage\n` +
-      `3️⃣ Comparison\n` +
-      `4️⃣ Movie update\n` +
-      `5️⃣ Custom\n` +
+      WhatsAppService.MANUAL_TYPE_TITLES.map((t, i) => `${['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'][i]} ${t}\n`).join('') +
       (layouts.length
         ? `\n📐 *Your saved layouts:*\n` + layouts.map((l, i) => `${WhatsAppService.MANUAL_TYPES.length + i + 1}. ${l.name ? `*${l.name}*` : `_${l.displayName}_`} — ${l.description}`).join('\n') + `\n`
         : '') +
@@ -1837,7 +1869,7 @@ export class WhatsAppService {
   private async handleManualImage(
     session: WhatsAppSessionDocument,
     from: string,
-    downloaded: { filePath: string; mimeType: string },
+    downloaded: { filePath: string; mimeType: string; width?: number; height?: number },
     caption: string
   ): Promise<void> {
     if (session.state === 'MANUAL_SUBJECTS') {
@@ -1847,21 +1879,31 @@ export class WhatsAppService {
         return;
       }
 
-      // Auto-detect wide screenshot, tweet, or square image (aspect > 0.82) vs narrow side-by-side slot (~0.62)
-      let isWide = false;
+      // Auto-detect wide screenshot, tweet, or square image (aspect > 0.82) vs narrow side-by-side slot (~0.62).
+      // Only while nothing was chosen: a "Fill"/"Fit" the person sent is never overridden by the next picture.
+      let switchedToFit = false;
       const lowerCaption = (caption || '').trim().toLowerCase();
       if (['fit', 'contain', 'nocrop', 'no crop'].includes(lowerCaption)) {
         session.manualSubjectFit = 'contain';
         await session.save();
-      } else {
-        try {
-          const img = await loadImage(downloaded.filePath);
-          if (img?.width && img?.height && (img.width / img.height) > 0.82) {
-            isWide = true;
-            session.manualSubjectFit = 'contain';
-            await session.save();
+      } else if (!session.manualSubjectFit) {
+        let w = downloaded.width || 0;
+        let h = downloaded.height || 0;
+        if (!w || !h) {
+          // the size is known for every received picture; only decode when it is not
+          try {
+            const img = await loadImage(downloaded.filePath);
+            w = img?.width || 0;
+            h = img?.height || 0;
+          } catch {
+            /* an unreadable size: leave the framing as it is */
           }
-        } catch {}
+        }
+        if (w && h && w / h > 0.82) {
+          switchedToFit = true;
+          session.manualSubjectFit = 'contain';
+          await session.save();
+        }
       }
 
       // Atomic push: several images can arrive in parallel webhooks.
@@ -1871,7 +1913,8 @@ export class WhatsAppService {
         { new: true }
       );
       const n = updated?.manualSubjects?.length || 0;
-      const fitNote = (isWide || session.manualSubjectFit === 'contain')
+      // said once, when it happens (not under every picture after it)
+      const fitNote = switchedToFit
         ? '\n📐 *Wide image detected:* Set to *Fit Whole Image (No Crop)* so edge text is not cut off. (Send *crop* if you want it filled).'
         : '';
       const added = `✅ Subject ${n} added${caption ? ` (label: "${caption}")` : ''}.${fitNote}`;
@@ -1883,7 +1926,8 @@ export class WhatsAppService {
         await this.sendTextMessage(from, `${added} That is all ${n} images.\n🎭 Now send the *reaction image* (a caption becomes the punchline).` + (await this.libraryHint()));
         return;
       }
-      await this.sendTextMessage(from, `${added} ${session.manualSlotCount ? `${session.manualSlotCount - n} more to go.` : 'Send more, or *done*.'}`);
+      if (session.manualSlotCount) await this.sendTextMessage(from, `${added} ${session.manualSlotCount - n} more to go.`);
+      else await this.ask(session, from, `${added} Send more, or *done*.`, [{ word: 'done', title: '✅ Done' }]);
       return;
     }
 
@@ -1971,11 +2015,7 @@ export class WhatsAppService {
       // the pictures and words are kept: "Retry" runs it again, a new punchline runs it with that
       session.state = 'AWAITING_RETRY';
       await session.save();
-      await this.sendTextMessage(
-        to,
-        `❌ *I could not make that meme:*\n${err?.message || 'Internal processing error'}\n\n` +
-        `Your pictures and words are saved. Send *Retry* to try again, a new *punchline* to try it with that, or *Reset* to start over.`
-      );
+      await this.offerRetry(session, to, `❌ *I could not make that meme:*\n${this.clipError(err)}\n\nYour pictures and words are saved.`);
     } finally {
       this.endRun(to, run);
     }
@@ -2000,9 +2040,10 @@ export class WhatsAppService {
   }
 
   /** The public address of a picture written to the output folder (WhatsApp fetches pictures from a public link). */
-  private async writeSheet(buf: Buffer): Promise<string> {
-    await fs.promises.mkdir(this.sheetDir, { recursive: true });
-    // sheets are only needed for the chat in progress: forget the old ones
+  private lastSheetSweep = 0;
+
+  /** Sheets are only needed for the chat in progress: forget the ones older than 6 hours. */
+  private async sweepSheets(): Promise<void> {
     try {
       for (const f of await fs.promises.readdir(this.sheetDir)) {
         if (!f.startsWith('wa_sheet_')) continue;
@@ -2011,6 +2052,15 @@ export class WhatsAppService {
       }
     } catch {
       /* nothing to tidy */
+    }
+  }
+
+  private async writeSheet(buf: Buffer): Promise<string> {
+    await fs.promises.mkdir(this.sheetDir, { recursive: true });
+    // the output folder holds every meme ever made: list it now and then, in the background, not before every reply
+    if (Date.now() - this.lastSheetSweep > SHEET_SWEEP_EVERY_MS) {
+      this.lastSheetSweep = Date.now();
+      void this.sweepSheets();
     }
     const name = `wa_sheet_${randomUUID()}.jpg`;
     await fs.promises.writeFile(path.join(this.sheetDir, name), buf);
@@ -2079,7 +2129,10 @@ export class WhatsAppService {
     session.libraryRecent = recent > 0;
     session.state = 'LIBRARY_FOLDERS';
     await session.save();
-    await this.sendTextMessage(from, folderListText(categories, total, recent));
+    // a tap list when it fits WhatsApp's 10 rows; typing a number, a folder name or search words works either way
+    const rows = folderListRows(categories, recent);
+    const sent = rows.length <= 10 && (await this.sendListMessage(from, folderListBody(total), 'Folders', rows.map(r => ({ id: this.tapId(session, r.reply), title: r.title, description: r.description }))));
+    if (!sent) await this.sendTextMessage(from, folderListText(categories, total, recent));
   }
 
   /** Leaves the library and tells the user what is expected next. */
@@ -2202,7 +2255,7 @@ export class WhatsAppService {
    * A reaction picture is in hand (sent, or chosen from the library). A stack of frames is never decided silently:
    * the user is asked which frame to use. Anything else goes straight on.
    */
-  private async afterReaction(session: WhatsAppSessionDocument, from: string, kind: 'viral' | 'manual', opts: { updated?: boolean }): Promise<void> {
+  private async afterReaction(session: WhatsAppSessionDocument, from: string, kind: ReactionNext, opts: { updated?: boolean }): Promise<void> {
     const look = await this.reactionLook(session);
     if (look?.a.stacked && !session.reactionFraming) {
       await this.askFraming(session, from, kind, look);
@@ -2211,7 +2264,7 @@ export class WhatsAppService {
     await this.continueAfterReaction(session, from, kind, look?.a || null, opts);
   }
 
-  private async askFraming(session: WhatsAppSessionDocument, from: string, kind: 'viral' | 'manual', look: { img: any; a: ReactionAnalysis }): Promise<void> {
+  private async askFraming(session: WhatsAppSessionDocument, from: string, kind: ReactionNext, look: { img: any; a: ReactionAnalysis }): Promise<void> {
     const options = framingOptions(look.a);
     session.state = 'AWAITING_FRAMING';
     session.framingNext = kind;
@@ -2237,7 +2290,7 @@ export class WhatsAppService {
 
   /** The answer to the frame question: a number, a word, or a tapped list row (`fr:<id>`). */
   private async answerFraming(session: WhatsAppSessionDocument, from: string, answer: string): Promise<void> {
-    const kind: 'viral' | 'manual' = session.framingNext === 'manual' ? 'manual' : 'viral';
+    const kind: ReactionNext = session.framingNext === 'manual' || session.framingNext === 'swap' ? session.framingNext : 'viral';
     const look = await this.reactionLook(session);
     if (!look || !look.a.stacked) {
       // the picture is gone or is not a stack any more: nothing to ask
@@ -2260,12 +2313,17 @@ export class WhatsAppService {
   private async continueAfterReaction(
     session: WhatsAppSessionDocument,
     from: string,
-    kind: 'viral' | 'manual',
+    kind: ReactionNext,
     a: ReactionAnalysis | null,
     opts: { updated?: boolean }
   ): Promise<void> {
     const warning = a ? softWarning(a, (session.reactionFraming as ReactionFraming | null) || undefined) : null;
     if (warning) await this.sendTextMessage(from, warning);
+
+    if (kind === 'swap') {
+      await this.swapReaction(session, from);
+      return;
+    }
 
     if (kind === 'manual') {
       if (session.punchline) {
@@ -2281,7 +2339,7 @@ export class WhatsAppService {
     if (session.punchline) {
       session.state = 'GENERATING';
       await session.save();
-      await this.sendTextMessage(from, '⏳ *Generating your meme...* Running AI vision analysis & discovering clean subject images. This takes ~30-60s.');
+      await this.sendTextMessage(from, GENERATING_VIRAL_TEXT);
       await this.generateAndSendMeme(session, from);
       return;
     }
@@ -2293,6 +2351,36 @@ export class WhatsAppService {
         ? `🎭 *Reaction image updated!*\n\nNow send the *Reacting Text / Punchline* to start generating.`
         : `🎭 *Reaction image received!*\n\nNow send the *Reacting Text / Punchline* (in Telugu or English) to place on the reaction image.`
     );
+  }
+
+  /**
+   * A new reaction picture for the meme waiting for approval: only the reaction panel is re-rendered, as the meme's next
+   * version (seconds). Before, the whole viral pipeline ran again (minutes): the reference was read again, the pictures
+   * searched again, and any subject picture swapped by hand was lost. If the swap fails, the meme stays as it was.
+   */
+  private async swapReaction(session: WhatsAppSessionDocument, from: string): Promise<void> {
+    const memeId = session.lastGeneratedMemeId;
+    session.framingNext = null;
+    session.state = 'AWAITING_APPROVAL';
+    await session.save();
+    if (!memeId || !session.reactionImagePath) {
+      await this.nudge(session, from);
+      return;
+    }
+    await this.sendTextMessage(from, '🔄 Putting in the new reaction picture… a few seconds.');
+    try {
+      const updated: any = await this.memeEngine.applyReactionFile(
+        memeId,
+        { filePath: session.reactionImagePath, mimeType: session.reactionMimeType || 'image/jpeg' },
+        { framing: session.reactionFraming || undefined }
+      );
+      this.noteLibraryUse(session);
+      await this.deliverMeme(session, from, updated, String(updated?.content?.punchline ?? session.punchline ?? ''), { keepCaption: true });
+    } catch (err: any) {
+      this.logger.error(`Could not swap the reaction picture of ${memeId}: ${err?.message || err}`);
+      await this.sendTextMessage(from, `⚠️ I could not change the reaction picture: ${this.clipError(err)}\nThe meme is as it was.`);
+      await this.sendReviewActions(session, from);
+    }
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -2435,7 +2523,7 @@ export class WhatsAppService {
       } else {
         session.pendingFormatId = format.formatId;
         session.state = 'LAYOUT_NAME';
-        await this.sendTextMessage(from, `✅ Learned a new layout: ${description}.\n\nWhat should I call it? (or *skip*)`);
+        await this.ask(session, from, `✅ Learned a new layout: ${description}.\n\nWhat should I call it? (or *skip*)`, [{ word: 'skip', title: '⏭️ Skip' }]);
       }
     } catch (err: any) {
       this.logger.error(`Layout analysis failed: ${err?.message || err}`);
@@ -2543,9 +2631,9 @@ export class WhatsAppService {
     session.state = next;
     await session.save();
     if (next === 'MANUAL_HEADLINE') {
-      await this.sendTextMessage(from, `📌 Send the *headline* for the top banner (or *skip*).`);
+      await this.ask(session, from, `📌 Send the *headline* for the top banner (or *skip*).`, [{ word: 'skip', title: '⏭️ Skip' }]);
     } else if (next === 'MANUAL_STATEMENT') {
-      await this.sendTextMessage(from, `📝 Send the *statement / news text* (or *skip*).`);
+      await this.ask(session, from, `📝 Send the *statement / news text* (or *skip*).`, [{ word: 'skip', title: '⏭️ Skip' }]);
     } else {
       await this.sendTextMessage(
         from,

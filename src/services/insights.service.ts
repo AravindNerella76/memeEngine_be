@@ -14,16 +14,9 @@ import { UPLOADS_ROOT, resolveApprovedFile } from '../security/path-guard';
 import { safeFetch } from '../security/safe-fetch';
 import { verifyImageBuffer } from '../security/image-verify';
 
-/** Instagram serves post pictures from its own CDN: only those addresses are downloaded (https, no credentials). */
-export function isInstagramImageUrl(raw: unknown): raw is string {
-  if (typeof raw !== 'string' || raw.length > 4000) return false;
-  try {
-    const u = new URL(raw);
-    return u.protocol === 'https:' && !u.username && !u.password && /(^|\.)(cdninstagram\.com|fbcdn\.net)$/i.test(u.hostname);
-  } catch {
-    return false;
-  }
-}
+import { isInstagramImageUrl } from '../security/instagram-cdn';
+
+export { isInstagramImageUrl };
 
 const GRAPH = 'https://graph.facebook.com/v21.0';
 /** Numbers younger than this are not asked for again (Instagram updates them slowly; calls are rate limited). */
