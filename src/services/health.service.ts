@@ -13,6 +13,8 @@ import { PushService } from './push.service';
 import { AlertRecord, SignInAlertService } from './signin-alerts.service';
 import { WhatsAppService } from './whatsapp.service';
 import { WhatsAppCredentialsService, WhatsAppStatus } from './whatsapp-credentials.service';
+import { PostSchedulerService } from './post-scheduler.service';
+import { VideoService } from './video.service';
 
 export type HealthStatus = 'ok' | 'warn' | 'bad' | 'off';
 
@@ -71,6 +73,10 @@ export interface HealthFacts {
   usage: { provider: string; used: number | null; limit: number; error?: string }[];
   storage: { writable: boolean; error?: string; freeBytes: number | null; ephemeral: boolean };
   push: { ready: boolean; problem: string | null; devices: number; signedInDevices: number; failingDevices: number } | null;
+  /** Planned Instagram posts (absent in older fixtures). */
+  planner?: { scheduled: number; failed: number; next: string | null } | null;
+  /** Whether videos for Reels can be made (ffmpeg). */
+  video?: { available: boolean; problem: string | null } | null;
 }
 
 const DAY = 86_400_000;
@@ -80,6 +86,14 @@ const ago = (from: Date, now: Date): string => {
   if (s < 5400) return `${Math.round(s / 60)} minutes ago`;
   if (s < 2 * 86400) return `${Math.round(s / 3600)} hours ago`;
   return `${Math.round(s / 86400)} days ago`;
+};
+/** "in 25 minutes", "in 3 hours", "in 2 days" ("any moment now" when due). */
+const inTime = (at: Date, now: Date): string => {
+  const s = Math.round((at.getTime() - now.getTime()) / 1000);
+  if (s < 60) return 'any moment now';
+  if (s < 5400) return `in ${Math.round(s / 60)} minutes`;
+  if (s < 2 * 86400) return `in ${Math.round(s / 3600)} hours`;
+  return `in ${Math.round(s / 86400)} days`;
 };
 const NGROK_DEFAULT = /jailer-effective-wiring\.ngrok-free\.dev/;
 const RANK: Record<HealthStatus, number> = { bad: 3, warn: 2, ok: 1, off: 0 };
@@ -211,6 +225,16 @@ export function buildHealth(f: HealthFacts): HealthReport {
         ? { id: 'public-url', title: 'Public address', status: 'warn', summary: 'The development tunnel address: publishing only works while that tunnel is running.', detail: f.publicBaseUrl }
         : { id: 'public-url', title: 'Public address', status: /^https:/i.test(f.publicBaseUrl) ? 'ok' : 'warn', summary: /^https:/i.test(f.publicBaseUrl) ? f.publicBaseUrl : `${f.publicBaseUrl} is not https: Instagram needs https.` }
   );
+  if (f.planner) {
+    const pl = f.planner;
+    ig.push(
+      pl.failed
+        ? { id: 'planner', title: 'Planned posts', status: 'warn', summary: `${pl.failed} planned post${pl.failed === 1 ? '' : 's'} could not go out.`, fix: { text: 'See why under each one, then try again or give it a new time.', to: '/planner', label: 'Planner' } }
+        : pl.scheduled
+          ? { id: 'planner', title: 'Planned posts', status: 'ok', summary: `${pl.scheduled} waiting${pl.next ? `; the next goes out ${inTime(new Date(pl.next), f.now)}` : ''}.` }
+          : { id: 'planner', title: 'Planned posts', status: 'off', summary: 'Nothing planned.', fix: { text: 'Open a meme and choose Schedule.', to: '/planner', label: 'Planner' } }
+    );
+  }
   groups.push({ id: 'instagram', title: 'Instagram', checks: ig });
 
   // ---- the engine ------------------------------------------------------------------------------
@@ -233,6 +257,13 @@ export function buildHealth(f: HealthFacts): HealthReport {
       const label = f.providers.find(p => p.id === u.provider)?.label || u.provider;
       engine.push({ id: `quota-${u.provider}`, title: `${label} quota`, status: pct >= 1 ? 'bad' : 'warn', summary: `${u.used} of ${u.limit} searches used this month${pct >= 1 ? ': it is skipped until next month' : ''}.` });
     }
+  }
+  if (f.video) {
+    engine.push(
+      f.video.available
+        ? { id: 'video', title: 'Videos for Reels', status: 'ok', summary: 'ffmpeg found: memes can be made into 9:16 videos.' }
+        : { id: 'video', title: 'Videos for Reels', status: 'off', summary: 'Videos cannot be made on this server yet.', detail: 'Pictures, publishing and everything else work without it.', fix: { text: f.video.problem || 'Install ffmpeg on the server (or set FFMPEG_PATH), then restart.' } }
+    );
   }
   groups.push({ id: 'engine', title: 'Meme engine', checks: engine });
 
@@ -283,7 +314,9 @@ export class HealthService {
     @Optional() private readonly vision?: VisionCliRunner,
     @Optional() private readonly discovery?: InternetSubjectDiscoveryService,
     @Optional() private readonly push?: PushService,
-    @Optional() private readonly alerts?: SignInAlertService
+    @Optional() private readonly alerts?: SignInAlertService,
+    @Optional() private readonly planner?: PostSchedulerService,
+    @Optional() private readonly videos?: VideoService
   ) {}
 
   async report(live = false): Promise<HealthReport> {
@@ -293,7 +326,7 @@ export class HealthService {
   private async facts(live: boolean): Promise<HealthFacts> {
     const cfg = getConfig();
     const hosted = Boolean(process.env.RENDER || cfg.auth.appHosts.length || /^https:/i.test(cfg.auth.appPublicUrl));
-    const [db, ownerExists, waLogin, waStatus, instagram, usage, push, storage] = await Promise.all([
+    const [db, ownerExists, waLogin, waStatus, instagram, usage, push, storage, planner] = await Promise.all([
       this.pingDb(),
       within(3000, () => this.auth.ownerExists(), true),
       within(3000, async () => (this.whatsappLogin ? this.whatsappLogin.configured() : { ok: false, reason: 'Not available.' }), { ok: false, reason: 'Could not check.' }),
@@ -301,7 +334,8 @@ export class HealthService {
       within(4000, async () => (this.instagram ? this.instagram.getSanitizedAccount() : null), null),
       within(4000, async () => (this.discovery ? this.discovery.describeUsage() : []), []),
       within(4000, async () => (this.push ? this.push.describe() : null), null),
-      this.storage()
+      this.storage(),
+      within(3000, async () => (this.planner ? this.planner.describe() : null), null)
     ]);
     const staticFlags = cfg.auth.staticUsername ? this.auth.staticFlags(String(cfg.auth.staticUsername).trim().toLowerCase()) : {};
     return {
@@ -327,7 +361,9 @@ export class HealthService {
       providers: this.discovery ? this.discovery.describeProviders() : [],
       usage: usage as HealthFacts['usage'],
       storage,
-      push
+      push,
+      planner,
+      video: this.videos ? (({ available, problem }) => ({ available, problem }))(this.videos.describe()) : null
     };
   }
 

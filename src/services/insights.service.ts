@@ -286,7 +286,7 @@ export class InsightsService implements OnModuleInit, OnModuleDestroy {
   private async doRefresh(force: boolean, limit: number): Promise<RefreshResult> {
     const account = this.oauth ? await this.oauth.getDecryptedTokenForPublishing().catch(() => null) : null;
     if (!account) {
-      this.lastProblem = 'No Instagram account is connected, so there are no numbers to fetch.';
+      this.lastProblem = 'No Instagram account is connected, so the numbers cannot be refreshed. Connect it in Settings > Instagram.';
       return { checked: 0, updated: 0, failed: 0, remaining: 0, problem: this.lastProblem };
     }
     const published = await this.collectPublished();

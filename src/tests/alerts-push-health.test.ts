@@ -221,6 +221,25 @@ describe('health report', () => {
     assert.match(find(r, 'instagram-account').summary, /@kanyaraasi_memes, connected for another 40 days/);
   });
 
+  it('planned posts and videos: failures send the owner to the planner; missing ffmpeg is "off", not an error', () => {
+    const f = good();
+    assert.equal(buildHealth(f).groups.flatMap(g => g.checks).some(c => c.id === 'planner' || c.id === 'video'), false, 'not reported when the server did not say');
+    f.planner = { scheduled: 2, failed: 0, next: new Date(NOW.getTime() + 3 * 3600_000).toISOString() };
+    f.video = { available: false, problem: 'Making videos needs ffmpeg on the server.' };
+    let r = buildHealth(f);
+    assert.equal(find(r, 'planner').status, 'ok');
+    assert.match(find(r, 'planner').summary, /2 waiting; the next goes out in 3 hours/);
+    assert.equal(find(r, 'video').status, 'off');
+    assert.match(find(r, 'video').fix!.text, /ffmpeg/);
+    assert.equal(r.overall, 'ok', '"off" never makes the studio look broken');
+    f.planner = { scheduled: 1, failed: 2, next: null };
+    f.video = { available: true, problem: null };
+    r = buildHealth(f);
+    assert.equal(find(r, 'planner').status, 'warn');
+    assert.equal(find(r, 'planner').fix!.to, '/planner');
+    assert.equal(find(r, 'video').status, 'ok');
+  });
+
   it('a database that does not answer is the worst news', () => {
     const f = good();
     f.db = { ok: false, ms: null, error: 'Not connected.' };
