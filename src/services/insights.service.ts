@@ -1,13 +1,29 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
+import * as path from 'path';
 import { Meme, MemeDocument } from '../schemas/meme.schema';
 import { InsightMetrics, MediaInsight, MediaInsightDocument } from '../schemas/media-insight.schema';
 import { ReactionImage, ReactionImageDocument } from '../schemas/reaction-image.schema';
 import { InstagramOAuthService } from './instagram-oauth.service';
+import { MemeEngineService } from './meme-engine.service';
+import { THUMB_DIR, ThumbnailService } from './thumbnail.service';
 import { UPLOADS_ROOT, resolveApprovedFile } from '../security/path-guard';
+import { safeFetch } from '../security/safe-fetch';
+import { verifyImageBuffer } from '../security/image-verify';
+
+/** Instagram serves post pictures from its own CDN: only those addresses are downloaded (https, no credentials). */
+export function isInstagramImageUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string' || raw.length > 4000) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && !u.username && !u.password && /(^|\.)(cdninstagram\.com|fbcdn\.net)$/i.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
 
 const GRAPH = 'https://graph.facebook.com/v21.0';
 /** Numbers younger than this are not asked for again (Instagram updates them slowly; calls are rate limited). */
@@ -191,7 +207,8 @@ export function buildOverview(rows: any[], tz: string, days: number): Omit<Insig
     punchline: r.punchline,
     metrics: r.metrics,
     interactions: interactionsOf(r.metrics),
-    thumbUrl: `/api/memes/${encodeURIComponent(r.memeId)}/thumb?v=${r.versionNumber}&w=240`
+    // the post's picture: the meme's own when this server has it, Instagram's copy otherwise (see picture())
+    thumbUrl: `/api/insights/picture/${encodeURIComponent(r.mediaId)}?w=240`
   });
   const hourLabel = (k: string) => `${String(k).padStart(2, '0')}:00`;
   return {
@@ -257,7 +274,10 @@ export class InsightsService implements OnModuleInit, OnModuleDestroy {
     @InjectModel(MediaInsight.name) private readonly model: Model<MediaInsightDocument>,
     @InjectModel(Meme.name) private readonly memes: Model<MemeDocument>,
     @Optional() private readonly oauth?: InstagramOAuthService,
-    @Optional() @InjectModel(ReactionImage.name) private readonly reactions?: Model<ReactionImageDocument>
+    @Optional() @InjectModel(ReactionImage.name) private readonly reactions?: Model<ReactionImageDocument>,
+    /** The meme's own picture for a post (absent in unit tests that do not need it). */
+    @Optional() private readonly engine?: MemeEngineService,
+    @Optional() private readonly thumbnails?: ThumbnailService
   ) {}
 
   onModuleInit(): void {
@@ -429,6 +449,71 @@ export class InsightsService implements OnModuleInit, OnModuleDestroy {
     }
     const hit: any = await this.reactions.findOne({ $or: [{ sha256: sha }, { fileSha256: sha }] }).select('category').lean().exec().catch(() => null);
     return hit?.category || '';
+  }
+
+  // ---- pictures of posts ------------------------------------------------------------------------
+
+  private readonly pictureJobs = new Map<string, Promise<void>>();
+
+  /**
+   * The picture of a post for the Insights page: the meme's own thumbnail when this server has the meme's picture, and
+   * otherwise the copy Instagram shows (a meme made on another server, deleted, or whose file is gone). Instagram's copy
+   * is fetched once and kept. Returns a JPEG path inside the output folder.
+   */
+  async picture(mediaId: string, width: number): Promise<string> {
+    const row: any = await this.model.findOne({ mediaId }).select('memeId versionNumber').lean().exec();
+    if (!row) throw new NotFoundException('That post is not in Insights.');
+    if (this.engine && this.thumbnails) {
+      const out = await this.engine.resolveOutputFile(row.memeId, row.versionNumber).catch(() => null);
+      if (out) {
+        try {
+          return await this.thumbnails.ensure(out.path, `${row.memeId}_v${out.version}`, width);
+        } catch {
+          /* the file vanished between the two steps: use Instagram's copy */
+        }
+      }
+    }
+    if (!this.thumbnails) throw new NotFoundException('Pictures are not available.');
+    const key = `ig_${mediaId}`;
+    const original = path.join(THUMB_DIR, `${key}_src.jpg`);
+    if (!fs.existsSync(original)) {
+      let job = this.pictureJobs.get(mediaId);
+      if (!job) {
+        job = this.downloadInstagramPicture(mediaId, original).finally(() => this.pictureJobs.delete(mediaId));
+        this.pictureJobs.set(mediaId, job);
+      }
+      await job;
+    }
+    return this.thumbnails.ensure(original, key, width);
+  }
+
+  /** Test hook: replaces the picture download (the Graph call still goes through `fetcher`). */
+  downloader: (url: string) => Promise<Buffer> = async url => (await safeFetch(url, { timeoutMs: 20_000, maxBytes: 15 * 1024 * 1024 })).body;
+
+  private async downloadInstagramPicture(mediaId: string, dest: string): Promise<void> {
+    const account = this.oauth ? await this.oauth.getDecryptedTokenForPublishing().catch(() => null) : null;
+    if (!account) throw new NotFoundException('No Instagram account is connected, so the picture of this post cannot be fetched.');
+    let r: { status: number; body: any };
+    try {
+      r = await this.fetcher(`${GRAPH}/${mediaId}?fields=media_type,media_url,thumbnail_url&access_token=${encodeURIComponent(account.accessToken)}`);
+    } catch {
+      throw new NotFoundException('Instagram could not be reached for the picture of this post.');
+    }
+    const b = r.body || {};
+    // a video's cover is its thumbnail; a picture's own address is media_url
+    const url = b.media_type === 'VIDEO' ? b.thumbnail_url || b.media_url : b.media_url || b.thumbnail_url;
+    if (b.error || !isInstagramImageUrl(url)) throw new NotFoundException('Instagram did not give the picture of this post.');
+    let data: Buffer;
+    try {
+      data = await this.downloader(url);
+      await verifyImageBuffer(data); // a real JPEG / PNG / WebP of sane size, nothing else is kept
+    } catch {
+      throw new NotFoundException('The picture of this post could not be downloaded from Instagram.');
+    }
+    await fs.promises.mkdir(THUMB_DIR, { recursive: true });
+    const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmp, data);
+    await fs.promises.rename(tmp, dest);
   }
 
   async overview(tz: string, days: number): Promise<InsightsOverview> {
