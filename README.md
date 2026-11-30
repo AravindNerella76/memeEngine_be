@@ -143,6 +143,68 @@ A picture you choose is recorded as yours (`sourceType`: `user_upload` / `online
 `selectedBy: user`, `aiVerified: false`): it gets technical validation (real image, size, decodes) but
 no identity check, and the AI regeneration never replaces it. Earlier versions are never modified.
 
+## Post planner (scheduled Instagram posts)
+
+The server posts a meme version at the chosen time, with every app closed (`PostSchedulerService`, a look every 30 s).
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/schedule?from=&to=&status=&memeId=` | posts in a time range, counts per status, and warnings (no Instagram account, connection expiring) |
+| `POST /api/schedule` | `{ memeId, versionNumber?, caption, scheduledFor, kind?: image\|reel, force? }`. `scheduledFor` must carry its zone (`…Z` or `+05:30`), be 1 minute to 180 days ahead. Instagram's rules (4:5 to 1.91:1 JPEG, 2,200 characters, 30 hashtags) are checked now, not at posting time |
+| `PUT /api/schedule/:postId` | `{ caption?, scheduledFor? }` (a failed or cancelled post given a new time is planned again) |
+| `DELETE /api/schedule/:postId` | cancel |
+| `POST /api/schedule/:postId/publish-now` | post now (also "try again" after a failure) |
+
+A due post is claimed with one atomic update before it is sent, so it goes out once even with two servers. Temporary
+failures (network, Meta busy or rate-limited, `is_transient`) are tried again after 5 and 20 minutes (3 tries); a
+permanent one (bad picture, no account, meme deleted) stops with the reason. A post left "publishing" by a server that
+stopped is marked failed after 15 minutes and **never retried by itself** (Instagram may already have it). Published
+and failed posts send a push notification.
+
+## Instagram insights
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/insights/overview?tz=Asia/Kolkata&days=90` | totals, interactions per post by hour / weekday (in `tz`), meme type, reaction folder and kind, best posts |
+| `GET /api/insights/best-times?tz=&count=` | the next moments on the best posting hours (the planner suggests them) |
+| `POST /api/insights/refresh` | `{ force? }` fetch fresh numbers now (at most 40 posts per call; the server also refreshes every 6 hours) |
+
+Likes and comments come with the current Instagram connection. Reach, saves, shares and views need the
+`instagram_manage_insights` permission: add it to the app's Facebook Login for Business configuration in Meta's
+dashboard and reconnect Instagram (the overview says `needsInsightsPermission` until then). Best hours use a log
+scale and smoothing, and an hour needs two or more posts, so one viral post does not decide them; with fewer than 8
+posts the defaults (13:00, 19:00, 21:00) are suggested. The reaction folder of a post is recognised by the fingerprint
+of its reaction picture (`fileSha256` in the library).
+
+## Smart reactions and "try other reactions"
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/reactions/suggest` | `{ punchline, headline?, context?, limit?, excludeIds? }`: folders, moods and pictures that fit, best first, each with its reason. The AI chooses folders and moods when it is available; otherwise the punchline's words decide (English, Telugu, transliterated Telugu, emoji) |
+| `POST /api/reactions/auto-tag` · `GET` · `POST …/stop` | background tagging of the library: moods from a fixed list, a few situation words, any printed text. Never names people; never changes the owner's own tags |
+| `POST /api/memes/:id/reaction/previews` | `{ imageIds }`: the meme with each picture as its reaction, 540 px wide, in memory |
+| `POST /api/memes/:id/reaction` | `{ imageId, baseVersion? }`: keep one; the next version with only the reaction picture changed (framing back to automatic) |
+
+## Videos for Reels and WhatsApp Status
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/video/status?recheck=1` | can this server make videos (ffmpeg with libx264)? |
+| `POST /api/memes/:id/video` | `{ version?, style?: reveal\|zoom, seconds? }`: 1080x1920 H.264/AAC MP4 (`reveal`: the reaction panel hidden, then the punchline appears; `zoom`: a slow push-in) |
+| `GET /api/memes/:id/video?version=` | the video made for a version |
+| `POST /api/memes/:id/video/publish` | `{ version?, caption, force? }`: post it as a Reel now (or plan it with `kind: "reel"`) |
+
+Videos need ffmpeg: on the PATH (`winget install Gyan.FFmpeg`, `apt install ffmpeg`, `brew install ffmpeg`) or
+`FFMPEG_PATH`. Without it everything else works and the Health page says how to add it. `/output` now also serves
+`.mp4` (Instagram downloads Reels from there, like pictures).
+
+## Phone notifications (mobile app)
+
+`POST /api/push/expo` `{ token, platform?, deviceName?, kinds? }` registers the app's Expo push token for this sign-in;
+`POST /api/push/expo/unregister` `{ token }` removes it. Phones are sent everything browsers get (meme ready, planned
+post published or failed, new sign-in) through Expo's push service; a phone Expo reports as gone is forgotten.
+`EXPO_ACCESS_TOKEN` is only needed when "enhanced push security" is on for the Expo project.
+
 ## Security model (summary)
 
 - The vision CLI runs without `--dangerously-skip-permissions`, with an isolated per-run profile
@@ -243,6 +305,7 @@ Running it on a public address: see [DEPLOY.md](DEPLOY.md).
 |---|---|---|
 | `npm test` | offline unit + mocked pipeline tests | nothing |
 | `MONGO_TEST_URI=mongodb://127.0.0.1:27999/meme_test npm run test:integration` | integration | a scratch MongoDB |
+| `MONGO_TEST_URI=mongodb://127.0.0.1:27999/meme_test npm test` | everything, including the planner / insights / smart-reaction integration tests | a scratch MongoDB (never the real database: the tests empty their collections) |
 | `npm run live:analyze -- <image>` | LIVE vision analysis | agy signed in |
 | `npm run live:viral -- --base http://127.0.0.1:3000 --reference <ref> --reaction <img> --punchline "..."` | LIVE end-to-end | running server, agy, internet, `SESSION_COOKIE="me_session=..."` (copy it from the browser) |
 | `npm run live:regenerate -- --meme <id> --instruction "..."` | LIVE regeneration | running server, agy, `SESSION_COOKIE` as above |
