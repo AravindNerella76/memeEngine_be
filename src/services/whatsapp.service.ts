@@ -25,6 +25,7 @@ import { SafeFetchError, safeFetch } from '../security/safe-fetch';
 import { loadImage } from '@napi-rs/canvas';
 import { OUTPUT_ROOT } from '../security/path-guard';
 import { ReactionLibraryService } from './reaction-library.service';
+import { InstagramLinkService, parseInstagramLink } from './instagram-link.service';
 import { ReactionAnalysis, ReactionFraming, analyzeReactionImage } from './reaction-framing';
 import {
   SHEET_PAGE,
@@ -50,6 +51,8 @@ export interface ReceivedImage {
   width: number;
   height: number;
   convertedFrom: ConvertedFrom;
+  /** Something to tell the person about the picture (e.g. only a preview of an Instagram post was available). */
+  note?: string;
 }
 
 /** One meme being made for one person. Kept in memory: it ends with the process, which is how a restart is noticed. */
@@ -175,7 +178,9 @@ export class WhatsAppService {
     // The owner's saved reaction pictures (the Reactions page of the app)
     @Optional() private readonly reactions?: ReactionLibraryService,
     // "Send this code to sign in" for the studio's sign-in page, and "Sign out everywhere"
-    @Optional() private readonly login?: WhatsAppLoginService
+    @Optional() private readonly login?: WhatsAppLoginService,
+    // A pasted Instagram post link becomes that post's picture
+    @Optional() private readonly instagramLinks?: InstagramLinkService
   ) {
     if (!fs.existsSync(this.mediaDir)) {
       fs.mkdirSync(this.mediaDir, { recursive: true });
@@ -454,6 +459,12 @@ export class WhatsAppService {
 
   /** Downloads a direct image link (SSRF-safe, size-capped) and converts it when needed. */
   async downloadImageFromUrl(rawUrl: string): Promise<ReceivedImage> {
+    // An Instagram post link is a web page, not a picture: use the post's own picture (see InstagramLinkService)
+    if (this.instagramLinks && parseInstagramLink(rawUrl)) {
+      const pic = await this.instagramLinks.fetchPicture(rawUrl);
+      const stored = await this.storeImage(pic.buffer);
+      return pic.note ? { ...stored, note: `📸 ${pic.note}` } : stored;
+    }
     let body: Buffer;
     try {
       const res = await safeFetch(this.directDownloadUrl(rawUrl), {
@@ -1070,6 +1081,7 @@ export class WhatsAppService {
       if (downloaded.convertedFrom === 'pdf') {
         await this.sendTextMessage(from, `📄 Using page 1 of your PDF (${downloaded.width}x${downloaded.height}px).`);
       }
+      if (downloaded.note) await this.sendTextMessage(from, downloaded.note);
 
       // A picture sent while the frame question or the library is open is a new reaction picture: carry on from there
       // (for a reaction swap on a finished meme, back to that meme with the new picture as its reaction)

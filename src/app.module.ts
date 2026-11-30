@@ -62,6 +62,8 @@ import { PostSchedulerService } from './services/post-scheduler.service';
 import { VideoService } from './services/video.service';
 import { InsightsService } from './services/insights.service';
 import { ReactionIntelligenceService } from './services/reaction-intelligence.service';
+import { InstagramLinkService } from './services/instagram-link.service';
+import { LinkController } from './controllers/link.controller';
 
 @Module({
   imports: [
@@ -105,7 +107,8 @@ import { ReactionIntelligenceService } from './services/reaction-intelligence.se
     ScheduleController,
     VideoController,
     InsightsController,
-    ReactionSwapController
+    ReactionSwapController,
+    LinkController
   ],
   providers: [
     AuthService,
@@ -139,7 +142,8 @@ import { ReactionIntelligenceService } from './services/reaction-intelligence.se
     PostSchedulerService,
     VideoService,
     InsightsService,
-    ReactionIntelligenceService
+    ReactionIntelligenceService,
+    InstagramLinkService
   ],
 })
 export class AppModule {}

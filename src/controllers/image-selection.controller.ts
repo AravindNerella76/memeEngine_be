@@ -1,7 +1,9 @@
-import { BadRequestException, Body, Controller, Delete, HttpCode, Param, Post, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, HttpCode, Optional, Param, Post, ServiceUnavailableException, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { discardUploads, flattenUploads, MulterUploadedFile, uploadOptions, verifyAndNormalizeUploads } from './meme.controller';
 import { ImageSelectionService } from '../services/image-selection.service';
+import { InstagramLinkService } from '../services/instagram-link.service';
+import { linkOf } from './link.controller';
 
 /**
  * Staged image choices (upload or online search) for Replace Image and for Viral Adaptation
@@ -9,7 +11,11 @@ import { ImageSelectionService } from '../services/image-selection.service';
  */
 @Controller('api/staged-images')
 export class ImageSelectionController {
-  constructor(private readonly selection: ImageSelectionService) {}
+  constructor(
+    private readonly selection: ImageSelectionService,
+    // Instagram post links (absent in tests that only need uploads)
+    @Optional() private readonly links?: InstagramLinkService
+  ) {}
 
   /** The user's own picture for a slot. Checked by content (real JPEG/PNG/WebP, size, decodes) and returned as a preview. */
   @Post('upload')
@@ -26,6 +32,19 @@ export class ImageSelectionController {
       // the picture is kept in memory until it is applied; the temporary upload is never needed again
       discardUploads(uploaded);
     }
+  }
+
+  /**
+   * The picture of an Instagram post, from its link: body { url }. Staged like an upload (your own choice), with the post
+   * recorded as its page. A preview-quality picture or a video's cover comes with a note saying so.
+   */
+  @Post('link')
+  @HttpCode(200)
+  async link(@Body() body: unknown) {
+    if (!this.links) throw new ServiceUnavailableException('Instagram links are not available on this server.');
+    const pic = await this.links.fetchPicture(linkOf(body));
+    const st = await this.selection.stageFromLink(pic.buffer, `instagram_${pic.shortcode}.${pic.ext}`, pic.canonical);
+    return { ...this.selection.toPublic(st), ...(pic.note ? { note: pic.note } : {}), quality: pic.quality, account: pic.username };
   }
 
   /** "Find another image online": body { query }. Returns downloaded, validated results with previews. */

@@ -205,6 +205,28 @@ Videos need ffmpeg: on the PATH (`winget install Gyan.FFmpeg`, `apt install ffmp
 post published or failed, new sign-in) through Expo's push service; a phone Expo reports as gone is forgotten.
 `EXPO_ACCESS_TOKEN` is only needed when "enhanced push security" is on for the Expo project.
 
+## Instagram post links
+
+Everywhere the studio takes a picture, an Instagram post link works too: the viral reference and reaction slots of
+both forms (also by pasting a link anywhere on the page), the manual form's subject pictures, Replace Image (a "Instagram
+link" tab), adding to the reaction library (web and phone), the phone's Create and Reactions screens, and the WhatsApp
+bot (a pasted link counts as a picture, as before for direct image links).
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/links/instagram/picture` | `{ url }` → the post's picture as image bytes (headers `X-Picture-Source`, `X-Picture-Quality: full\|preview`, `X-Picture-Note`) |
+| `POST /api/staged-images/link` | `{ url }` → the picture staged like an upload (your own choice), with the post recorded as its page |
+
+`InstagramLinkService` uses Meta's documented routes, in this order: **your own posts** through the connected account
+(Graph API, full picture); **other business or creator accounts** through Business Discovery (full picture), with the
+account name taken from the link, Instagram's embed code (oEmbed) or the post's public page metadata; otherwise the
+**preview picture** in the post's public page metadata (what Meta recommends for thumbnails since oEmbed stopped
+returning them in November 2025): smaller and possibly cropped, and the answer says so. A carousel link copied while
+picture N shows (`img_index=N`) takes that picture; a Reel gives its cover. Only strictly parsed Instagram post links are
+accepted, only Instagram's own image servers are downloaded from (safeFetch), the bytes must be a real image, answers
+are cached for an hour, and at most 20 links are looked up per minute. Private or deleted posts cannot be read: the
+answer says to send a screenshot instead.
+
 ## Security model (summary)
 
 - The vision CLI runs without `--dangerously-skip-permissions`, with an isolated per-run profile
