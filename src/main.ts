@@ -79,10 +79,11 @@ async function bootstrap() {
     maxAge: 600
   });
 
-  // Generated memes are public by design (gallery + downloads). Only image files are served, no
-  // dotfiles, no directory listings. Uploaded/discovered source images are NOT served at all.
+  // Generated memes are public by design (gallery + downloads, and Instagram fetches them from here). Only finished
+  // pictures and their videos (MP4, for Reels) are served, no dotfiles, no directory listings. Uploaded/discovered
+  // source images are NOT served at all.
   app.use('/output', (req: express.Request, res: express.Response, next: express.NextFunction) =>
-    /\.(png|jpe?g)$/i.test(req.path) ? next() : res.status(404).end()
+    /\.(png|jpe?g|mp4)$/i.test(req.path) ? next() : res.status(404).end()
   );
   // File names carry the meme id and version, so an hour of caching is safe and saves revalidating every image on each visit.
   app.use('/output', express.static(OUTPUT_ROOT, { dotfiles: 'deny', index: false, redirect: false, maxAge: '1h' }));

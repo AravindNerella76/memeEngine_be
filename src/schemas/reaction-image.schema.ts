@@ -29,6 +29,20 @@ export class ReactionImage {
   @Prop({ required: true, unique: true, index: true })
   sha256: string;
 
+  /**
+   * Fingerprint of the bytes as stored (differs from sha256 when the picture was converted or shrunk on arrival). A meme
+   * made with a library picture carries exactly these bytes, which is how its folder is recognised later (Insights).
+   */
+  @Prop({ type: String, index: true, sparse: true })
+  fileSha256?: string;
+
+  /**
+   * What the AI saw in the picture, kept apart from the owner's own tags (which it never changes):
+   * moods from a fixed list, a few situation words, and any text printed on the picture.
+   */
+  @Prop({ type: Object, default: null })
+  autoTags: { moods: string[]; keywords: string[]; text: string; model: string; taggedAt: Date } | null;
+
   @Prop({ required: true })
   mimeType: string;
 

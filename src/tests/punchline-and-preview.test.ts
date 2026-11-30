@@ -107,18 +107,31 @@ describe('engine: change the punchline / preview a manual meme', () => {
   });
 
   it('previews a manual meme in memory: a real picture, and nothing saved anywhere', async () => {
-    const filesBefore = fs.readdirSync(OUTPUT_ROOT).sort();
+    // Watch this process's own writes: other test files run at the same time in other processes and write into the
+    // shared output folder, so comparing its listing before and after was a race.
+    const realFs: typeof fs = require('fs');
+    const original = realFs.writeFileSync;
+    const writes: string[] = [];
+    (realFs as any).writeFileSync = (p: any, ...rest: any[]) => {
+      writes.push(String(p));
+      return (original as any).call(realFs, p, ...rest);
+    };
     const savesBefore = saves;
-    const r = await engine.previewManual({
-      content: { topic: 'preview', headline: 'PREVIEW HEADLINE', punchline: 'ప్రివ్యూ లైన్', itemLabels: ['A', 'B', 'C'] },
-      assets: assets(),
-      design: { canvasPreset: 'portrait_4_5' } as any,
-      layout: { memeType: 'comparison' }
-    });
+    let r!: { image: string; width: number; height: number };
+    try {
+      r = await engine.previewManual({
+        content: { topic: 'preview', headline: 'PREVIEW HEADLINE', punchline: 'ప్రివ్యూ లైన్', itemLabels: ['A', 'B', 'C'] },
+        assets: assets(),
+        design: { canvasPreset: 'portrait_4_5' } as any,
+        layout: { memeType: 'comparison' }
+      });
+    } finally {
+      (realFs as any).writeFileSync = original;
+    }
     assert.match(r.image, /^data:image\/jpeg;base64,/);
     assert.deepEqual([r.width, r.height], [1080, 1350]);
     assert.ok(Buffer.from(r.image.split(',')[1], 'base64').length > 20_000, 'a real render, not a placeholder');
-    assert.deepEqual(fs.readdirSync(OUTPUT_ROOT).sort(), filesBefore, 'no file was written');
+    assert.deepEqual(writes.filter(p => p.startsWith(OUTPUT_ROOT) || /meme_/.test(p)), [], 'no file was written');
     assert.equal(saves, savesBefore, 'no record was saved');
   });
 

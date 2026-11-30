@@ -79,7 +79,8 @@ describe('sign-in over HTTP (integration)', { skip }, () => {
 
   it('before an owner exists: everything is locked and the app is told setup is needed', async () => {
     const me = await call('/api/auth/me');
-    assert.deepEqual(me.json, { authEnabled: true, authenticated: false, setupRequired: true });
+    // whatsappLogin: whether "sign in with a WhatsApp code" is offered (no WhatsApp bot is set up in this test)
+    assert.deepEqual(me.json, { authEnabled: true, authenticated: false, setupRequired: true, whatsappLogin: false });
     const r = await call('/api/secret');
     assert.equal(r.status, 401);
     assert.equal(r.json.code, 'auth_required');
@@ -108,7 +109,7 @@ describe('sign-in over HTTP (integration)', { skip }, () => {
   it('with that cookie the protected route works and /me names the user', async () => {
     const { cookie } = await login();
     assert.equal((await call('/api/secret', { cookie })).status, 200);
-    assert.deepEqual((await call('/api/auth/me', { cookie })).json, { authEnabled: true, authenticated: true, username: OWNER });
+    assert.deepEqual((await call('/api/auth/me', { cookie })).json, { authEnabled: true, authenticated: true, username: OWNER, whatsappLogin: false });
   });
 
   it('stores only a hash of the token', async () => {

@@ -582,3 +582,287 @@ export function validateReactionBulk(body: unknown): { action: 'move' | 'delete'
 }
 
 export const isReactionId = (v: unknown): v is string => typeof v === 'string' && UUID_RE.test(v);
+
+// -----------------------------------------------------------------------------------------------
+// Shared small checks for the planning, insights and smart-reaction endpoints
+// -----------------------------------------------------------------------------------------------
+
+/** Meme, post and reaction ids are server-made UUIDs. */
+export const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID_RE.test(v);
+
+/** A whole number from a JSON body (a number, or digits in a string). */
+function wholeNumber(o: Obj, key: string, min: number, max: number, e: Errors, label = key): number | undefined {
+  const v = o[key];
+  if (v === undefined || v === null || v === '') return undefined;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d{1,7}$/.test(v.trim()) ? Number(v) : NaN;
+  if (!Number.isInteger(n) || n < min || n > max) {
+    e.add(`${label} must be a whole number from ${min} to ${max}`);
+    return undefined;
+  }
+  return n;
+}
+
+/**
+ * An IANA time zone ("Asia/Kolkata", "UTC"). Times are stored as instants; the zone only decides how hours and days
+ * are grouped for the owner. Null when missing; an error when present but not a zone this server knows.
+ */
+export function validateTimeZone(v: unknown, e: Errors): string | null {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v !== 'string' || v.length > 64 || !/^[A-Za-z][A-Za-z0-9_+-]*(\/[A-Za-z0-9_+-]+){0,2}$/.test(v)) {
+    e.add('tz must be a time zone name such as Asia/Kolkata');
+    return null;
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: v });
+    return v;
+  } catch {
+    e.add(`tz "${v}" is not a time zone this server knows`);
+    return null;
+  }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Scheduled Instagram posts
+// -----------------------------------------------------------------------------------------------
+
+export const CAPTION_MAX = 2200;
+/** Instagram refuses a caption with more than 30 hashtags (the whole post fails, so it is caught here). */
+export const CAPTION_MAX_HASHTAGS = 30;
+export const SCHEDULE_MIN_LEAD_MS = 60_000;
+export const SCHEDULE_MAX_AHEAD_DAYS = 180;
+const POST_KIND_VALUES = ['image', 'reel'] as const;
+const POST_STATUS_VALUES = ['scheduled', 'publishing', 'published', 'failed', 'cancelled'] as const;
+// a date and time with its zone, so "19:30" can never be read in the server's zone by mistake
+const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
+
+/** Instagram's caption rules, checked before anything is stored. Returns the caption with surrounding spaces removed. */
+export function validateCaption(v: unknown, e: Errors): string | undefined {
+  if (v === undefined || v === null || (typeof v === 'string' && !v.trim())) {
+    e.add('caption is required');
+    return undefined;
+  }
+  if (typeof v !== 'string' || v.includes('\0')) {
+    e.add('caption must be text');
+    return undefined;
+  }
+  const caption = v.trim();
+  if (caption.length > CAPTION_MAX) {
+    e.add(`caption is ${caption.length} characters; Instagram allows ${CAPTION_MAX}`);
+    return undefined;
+  }
+  const hashtags = (caption.match(/(^|\s)#[^\s#]+/gu) || []).length;
+  if (hashtags > CAPTION_MAX_HASHTAGS) {
+    e.add(`caption has ${hashtags} hashtags; Instagram allows ${CAPTION_MAX_HASHTAGS}`);
+    return undefined;
+  }
+  return caption;
+}
+
+function scheduleTime(v: unknown, e: Errors, now: Date): Date | undefined {
+  if (typeof v !== 'string' || !ISO_WITH_ZONE.test(v.trim())) {
+    e.add('scheduledFor must be a date and time with its zone, e.g. 2026-12-01T19:30:00+05:30');
+    return undefined;
+  }
+  const d = new Date(v.trim());
+  if (Number.isNaN(d.getTime())) {
+    e.add('scheduledFor is not a real date');
+    return undefined;
+  }
+  if (d.getTime() < now.getTime() + SCHEDULE_MIN_LEAD_MS) {
+    e.add('scheduledFor must be at least a minute from now (use "Post now" to post straight away)');
+    return undefined;
+  }
+  if (d.getTime() > now.getTime() + SCHEDULE_MAX_AHEAD_DAYS * 86_400_000) {
+    e.add(`scheduledFor can be at most ${SCHEDULE_MAX_AHEAD_DAYS} days ahead`);
+    return undefined;
+  }
+  return d;
+}
+
+export interface ValidatedScheduleCreate {
+  memeId: string;
+  versionNumber?: number;
+  caption: string;
+  scheduledFor: Date;
+  kind: 'image' | 'reel';
+  force: boolean;
+}
+
+/** POST /api/schedule  { memeId, versionNumber?, caption, scheduledFor, kind?, force? } */
+export function validateScheduleCreate(body: unknown, now = new Date()): ValidatedScheduleCreate {
+  const o: Obj = isObj(body) ? body : {};
+  const e = new Errors();
+  if (!isUuid(o.memeId)) e.add('memeId is required (the meme to post)');
+  const versionNumber = wholeNumber(o, 'versionNumber', 1, 100_000, e);
+  const caption = validateCaption(o.caption, e);
+  const scheduledFor = scheduleTime(o.scheduledFor, e, now);
+  const kind = oneOf(o, 'kind', POST_KIND_VALUES, e) || 'image';
+  if (o.force !== undefined && typeof o.force !== 'boolean') e.add('force must be true or false');
+  e.throwIfAny();
+  return { memeId: o.memeId as string, versionNumber, caption: caption as string, scheduledFor: scheduledFor as Date, kind, force: o.force === true };
+}
+
+/** PUT /api/schedule/:postId  { caption?, scheduledFor? } (at least one) */
+export function validateScheduleUpdate(body: unknown, now = new Date()): { caption?: string; scheduledFor?: Date } {
+  const o: Obj = isObj(body) ? body : {};
+  const e = new Errors();
+  const out: { caption?: string; scheduledFor?: Date } = {};
+  if (o.caption !== undefined) out.caption = validateCaption(o.caption, e);
+  if (o.scheduledFor !== undefined) out.scheduledFor = scheduleTime(o.scheduledFor, e, now);
+  if (o.caption === undefined && o.scheduledFor === undefined) e.add('Nothing to change: send caption and/or scheduledFor');
+  e.throwIfAny();
+  return out;
+}
+
+export interface ValidatedScheduleQuery {
+  from?: Date;
+  to?: Date;
+  status?: Array<(typeof POST_STATUS_VALUES)[number]>;
+  memeId?: string;
+  limit: number;
+}
+
+/** GET /api/schedule?from=&to=&status=scheduled,failed&memeId=&limit= */
+export function validateScheduleQuery(q: unknown): ValidatedScheduleQuery {
+  const o: Obj = isObj(q) ? q : {};
+  const e = new Errors();
+  const date = (key: 'from' | 'to'): Date | undefined => {
+    const v = str(o, key, 40, e);
+    if (v === undefined) return undefined;
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) {
+      e.add(`${key} must be a date (ISO 8601)`);
+      return undefined;
+    }
+    return d;
+  };
+  const from = date('from');
+  const to = date('to');
+  if (from && to && to.getTime() < from.getTime()) e.add('to must not be before from');
+  if (from && to && to.getTime() - from.getTime() > 400 * 86_400_000) e.add('ask for at most 400 days at once');
+  let status: ValidatedScheduleQuery['status'];
+  const rawStatus = str(o, 'status', 80, e);
+  if (rawStatus !== undefined) {
+    const parts = rawStatus.split(',').map(s => s.trim()).filter(Boolean);
+    if (!parts.every(p => (POST_STATUS_VALUES as readonly string[]).includes(p))) e.add(`status must be among: ${POST_STATUS_VALUES.join(', ')}`);
+    else status = parts as ValidatedScheduleQuery['status'];
+  }
+  let memeId: string | undefined;
+  if (o.memeId !== undefined && o.memeId !== '') {
+    if (!isUuid(o.memeId)) e.add('memeId is not valid');
+    else memeId = o.memeId;
+  }
+  const limit = intParam(o, 'limit', 1, 500, 200, e);
+  e.throwIfAny();
+  return { from, to, status, memeId, limit };
+}
+
+// -----------------------------------------------------------------------------------------------
+// Instagram insights
+// -----------------------------------------------------------------------------------------------
+
+/** GET /api/insights/overview?tz=&days= and /api/insights/best-times?tz=&count= */
+export function validateInsightsQuery(q: unknown): { tz: string; days: number; count: number } {
+  const o: Obj = isObj(q) ? q : {};
+  const e = new Errors();
+  const tz = validateTimeZone(o.tz, e) || 'UTC';
+  const days = intParam(o, 'days', 1, 730, 90, e);
+  const count = intParam(o, 'count', 1, 12, 3, e);
+  e.throwIfAny();
+  return { tz, days, count };
+}
+
+// -----------------------------------------------------------------------------------------------
+// Smart reactions: auto-tagging, suggestions, and swapping a meme's reaction picture
+// -----------------------------------------------------------------------------------------------
+
+export interface ValidatedSuggestBody {
+  punchline: string;
+  headline?: string;
+  context?: string;
+  limit: number;
+  excludeIds: string[];
+}
+
+/** POST /api/reactions/suggest  { punchline, headline?, context?, limit?, excludeIds? } */
+export function validateSuggestBody(body: unknown): ValidatedSuggestBody {
+  const o: Obj = isObj(body) ? body : {};
+  const e = new Errors();
+  const punchline = str(o, 'punchline', 1000, e, { required: true, label: 'punchline' });
+  if (punchline !== undefined && !punchline.trim()) e.add('punchline is required');
+  const headline = str(o, 'headline', 300, e, { label: 'headline' });
+  const context = str(o, 'context', 300, e, { label: 'context' });
+  const limit = wholeNumber(o, 'limit', 1, 24, e) ?? 8;
+  const excludeIds = strArray(o, 'excludeIds', 50, 40, e) || [];
+  if (!excludeIds.every(id => UUID_RE.test(id))) e.add('excludeIds must be reaction picture ids');
+  e.throwIfAny();
+  return { punchline: (punchline as string).trim(), headline: headline?.trim() || undefined, context: context?.trim() || undefined, limit, excludeIds };
+}
+
+/** POST /api/reactions/auto-tag  { ids?, onlyUntagged? }  (no ids = the whole library) */
+export function validateAutoTagBody(body: unknown): { ids?: string[]; onlyUntagged: boolean } {
+  const o: Obj = isObj(body) ? body : {};
+  const e = new Errors();
+  const ids = strArray(o, 'ids', REACTION_MAX_IDS, 40, e);
+  if (ids && !ids.every(id => UUID_RE.test(id))) e.add('ids must be reaction picture ids');
+  if (o.onlyUntagged !== undefined && typeof o.onlyUntagged !== 'boolean') e.add('onlyUntagged must be true or false');
+  e.throwIfAny();
+  return { ids: ids && ids.length ? ids : undefined, onlyUntagged: o.onlyUntagged !== false };
+}
+
+/** POST /api/memes/:id/reaction(/preview)  { imageId, baseVersion? }: a picture from the reaction library. */
+export function validateReactionChange(body: unknown): { imageId: string; baseVersion?: number } {
+  const o: Obj = isObj(body) ? body : {};
+  const e = new Errors();
+  if (!isUuid(o.imageId)) e.add('imageId is required (a picture from the reaction library)');
+  const baseVersion = wholeNumber(o, 'baseVersion', 1, 100_000, e);
+  e.throwIfAny();
+  return { imageId: o.imageId as string, baseVersion };
+}
+
+/** POST /api/memes/:id/reaction/previews  { imageIds: [...] } (2-6 pictures side by side). */
+export function validateReactionPreviews(body: unknown): { imageIds: string[] } {
+  const o: Obj = isObj(body) ? body : {};
+  const e = new Errors();
+  const ids = strArray(o, 'imageIds', 6, 40, e);
+  if (!ids || !ids.length) e.add('imageIds is required (1-6 reaction pictures)');
+  else if (!ids.every(id => UUID_RE.test(id))) e.add('imageIds must be reaction picture ids');
+  e.throwIfAny();
+  return { imageIds: [...new Set(ids as string[])] };
+}
+
+// -----------------------------------------------------------------------------------------------
+// Video (Reels)
+// -----------------------------------------------------------------------------------------------
+
+export const VIDEO_STYLES = ['reveal', 'zoom'] as const;
+export type VideoStyle = (typeof VIDEO_STYLES)[number];
+
+/** POST /api/memes/:id/video  { version?, style?, seconds? } */
+export function validateVideoRequest(body: unknown): { version?: number; style: VideoStyle; seconds: number } {
+  const o: Obj = isObj(body) ? body : {};
+  const e = new Errors();
+  const version = wholeNumber(o, 'version', 1, 100_000, e);
+  const style = oneOf(o, 'style', VIDEO_STYLES, e) || 'reveal';
+  const seconds = wholeNumber(o, 'seconds', 4, 30, e) ?? 8;
+  e.throwIfAny();
+  return { version, style, seconds };
+}
+
+// -----------------------------------------------------------------------------------------------
+// Phone notifications (Expo push tokens from the mobile app)
+// -----------------------------------------------------------------------------------------------
+
+/** What Expo hands the app: ExponentPushToken[xxxx] (or ExpoPushToken[xxxx]). */
+export const EXPO_TOKEN_RE = /^Expo(nent)?PushToken\[[A-Za-z0-9_-]{8,200}\]$/;
+
+/** POST /api/push/expo  { token, platform?, deviceName?, kinds? } */
+export function validateExpoRegistration(body: unknown): { token: string; platform: 'ios' | 'android' | 'other'; deviceName: string; kinds?: unknown } {
+  const o: Obj = isObj(body) ? body : {};
+  const e = new Errors();
+  if (typeof o.token !== 'string' || !EXPO_TOKEN_RE.test(o.token)) e.add('token must be an Expo push token (ExponentPushToken[...])');
+  const platform = oneOf(o, 'platform', ['ios', 'android', 'other'] as const, e) || 'other';
+  const deviceName = (str(o, 'deviceName', 80, e, { label: 'deviceName' }) || '').replace(/\s+/g, ' ').trim();
+  e.throwIfAny();
+  return { token: o.token as string, platform, deviceName, kinds: o.kinds };
+}

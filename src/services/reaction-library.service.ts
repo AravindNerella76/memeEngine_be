@@ -30,6 +30,8 @@ export interface ReactionSummary {
   usedCount: number;
   lastUsedAt: string | null;
   createdAt: string;
+  /** What the AI saw (moods, situation words, printed text); null until the picture is auto-tagged. */
+  autoTags: { moods: string[]; keywords: string[]; text: string } | null;
 }
 
 export interface AddReactionResult {
@@ -37,9 +39,9 @@ export interface AddReactionResult {
   image: ReactionSummary;
 }
 
-const SUMMARY_FIELDS = 'imageId category name tags width height bytes mimeType usedCount lastUsedAt createdAt';
+const SUMMARY_FIELDS = 'imageId category name tags width height bytes mimeType usedCount lastUsedAt createdAt autoTags';
 
-function summarize(d: any): ReactionSummary {
+export function summarize(d: any): ReactionSummary {
   return {
     imageId: d.imageId,
     category: d.category,
@@ -51,9 +53,12 @@ function summarize(d: any): ReactionSummary {
     mimeType: d.mimeType,
     usedCount: d.usedCount || 0,
     lastUsedAt: d.lastUsedAt ? new Date(d.lastUsedAt).toISOString() : null,
-    createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : new Date(0).toISOString()
+    createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : new Date(0).toISOString(),
+    autoTags: d.autoTags ? { moods: d.autoTags.moods || [], keywords: d.autoTags.keywords || [], text: d.autoTags.text || '' } : null
   };
 }
+
+export { SUMMARY_FIELDS as REACTION_SUMMARY_FIELDS };
 
 /** True when any pixel is noticeably transparent (checked on a small copy). */
 function hasAlpha(img: { width: number; height: number }, source: any): boolean {
@@ -87,7 +92,8 @@ export class ReactionLibraryService {
     if (q.category) filter.category = q.category;
     if (q.search) {
       const rx = new RegExp(escapeRegex(q.search), 'i');
-      filter.$or = [{ name: rx }, { tags: rx }, { category: rx }];
+      // the owner's words first, then what the AI saw (moods, situation words, text printed on the picture)
+      filter.$or = [{ name: rx }, { tags: rx }, { category: rx }, { 'autoTags.moods': rx }, { 'autoTags.keywords': rx }, { 'autoTags.text': rx }];
     }
     // "recent" and "used" are for the quick-pick row: only pictures that were actually used
     let sort: Record<string, 1 | -1> = { createdAt: -1, imageId: 1 };
@@ -180,6 +186,7 @@ export class ReactionLibraryService {
         name: input.name || '',
         tags: input.tags || [],
         sha256,
+        fileSha256: createHash('sha256').update(data).digest('hex'),
         mimeType,
         width,
         height,

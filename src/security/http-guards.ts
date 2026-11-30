@@ -102,12 +102,12 @@ export function securityHeaders(opts: { hsts?: boolean } = {}): RequestHandler {
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-/** Paths a tunnel visitor (e.g. Meta via ngrok) may reach: webhook, OAuth callback, generated images. */
+/** Paths a tunnel visitor (e.g. Meta via ngrok) may reach: webhook, OAuth callback, generated images and their Reel videos. */
 export function isTunnelPathAllowed(method: string, path: string): boolean {
   const m = method.toUpperCase();
   if (path === '/api/whatsapp/webhook') return m === 'GET' || m === 'POST';
   if (path === '/api/instagram/auth/callback') return m === 'GET';
-  if (/^\/output\/[^/]+\.(png|jpe?g)$/i.test(path)) return m === 'GET' || m === 'HEAD';
+  if (/^\/output\/[^/]+\.(png|jpe?g|mp4)$/i.test(path)) return m === 'GET' || m === 'HEAD';
   return false;
 }
 

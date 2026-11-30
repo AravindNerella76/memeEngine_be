@@ -2,11 +2,14 @@ import { Body, Controller, Delete, Get, HttpCode, NotFoundException, Param, Post
 import { AuthedRequest } from '../auth/auth.guard';
 import { PUSH_KINDS } from '../schemas/push.schemas';
 import { PushService } from '../services/push.service';
+import { validateExpoRegistration } from '../security/request-validation';
 
 /**
  * Notifications on this device, even with the studio closed.
  *   GET    /api/push/key                the server's public key (the browser subscribes with it)
  *   POST   /api/push/subscribe          { subscription, kinds? } -> { id, kinds }
+ *   POST   /api/push/expo               { token, platform?, deviceName?, kinds? } (the mobile app) -> { id, kinds }
+ *   POST   /api/push/expo/unregister    { token }
  *   GET    /api/push/devices            every device that gets notifications
  *   PUT    /api/push/devices/:id        { kinds } what this device is told about
  *   DELETE /api/push/devices/:id        stop notifications on that device
@@ -29,6 +32,21 @@ export class PushController {
     // with login switched off there is no session: the device is tied to a fixed marker and always counts as signed in
     const sessionHash = req.auth?.tokenHash || 'auth-disabled';
     return this.push.subscribe(body?.subscription, sessionHash, String(req.headers['user-agent'] || ''), body?.kinds);
+  }
+
+  /** The mobile app on this phone allowed notifications: { token: ExponentPushToken[...], platform?, deviceName?, kinds? }. */
+  @Post('expo')
+  @HttpCode(200)
+  registerPhone(@Body() body: unknown, @Req() req: AuthedRequest) {
+    const sessionHash = req.auth?.tokenHash || 'auth-disabled';
+    return this.push.registerExpo(validateExpoRegistration(body), sessionHash);
+  }
+
+  /** The app signed out or turned notifications off: { token }. */
+  @Post('expo/unregister')
+  @HttpCode(200)
+  async unregisterPhone(@Body() body: any) {
+    return { removed: await this.push.unregisterExpo(String(body?.token || '')) };
   }
 
   @Get('devices')

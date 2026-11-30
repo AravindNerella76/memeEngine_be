@@ -156,6 +156,17 @@ export interface PushConfig {
   vapidPrivateKey?: string;
   /** PUSH_CONTACT: a mailto: or https: address push services may use to reach the server's operator. */
   contact: string;
+  /**
+   * EXPO_ACCESS_TOKEN (optional): only needed when "Enhanced security for push notifications" is switched on for the
+   * mobile app's Expo project. Phone notifications work without it otherwise.
+   */
+  expoAccessToken?: string;
+}
+
+/** Videos of memes (Reels, WhatsApp Status). */
+export interface VideoConfig {
+  /** FFMPEG_PATH: full path of the ffmpeg program. When unset, ffmpeg is looked for on the PATH. */
+  ffmpegPath?: string;
 }
 
 export type LogLevelSetting = 'error' | 'warn' | 'log' | 'debug' | 'verbose';
@@ -210,6 +221,8 @@ export interface AppConfig {
   whatsapp: WhatsAppConfig;
   auth: AuthConfig;
   push: PushConfig;
+  /** Optional so older test fixtures that build a config by hand stay valid. */
+  video?: VideoConfig;
   limits: { maxUploadBytes: number };
   /** Adds a redacted configuration snapshot to generation reports and logs pipeline details. */
   diagnostics: boolean;
@@ -503,8 +516,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     push: {
       vapidPublicKey: str(env, 'VAPID_PUBLIC_KEY'),
       vapidPrivateKey: str(env, 'VAPID_PRIVATE_KEY'),
-      contact: pushContact(str(env, 'PUSH_CONTACT'), str(env, 'APP_PUBLIC_URL'))
+      contact: pushContact(str(env, 'PUSH_CONTACT'), str(env, 'APP_PUBLIC_URL')),
+      expoAccessToken: str(env, 'EXPO_ACCESS_TOKEN')
     },
+    video: { ffmpegPath: str(env, 'FFMPEG_PATH') },
     auth: loadAuthConfig(env),
     limits: { maxUploadBytes: HARD_MAX_UPLOAD_BYTES },
     diagnostics: false,

@@ -33,7 +33,8 @@ export interface GeminiModelSettings {
 /** Which model and thinking level a task uses (the CLI model names in the task are ignored here). */
 export function geminiModelFor(s: GeminiModelSettings, purpose: VisionPurpose): { model: string; thinking: GeminiThinking } {
   if (purpose === 'reference_analysis') return { model: s.analysisModel, thinking: s.analysisThinking };
-  if (purpose === 'instruction_interpretation') return { model: s.instructionModel, thinking: s.instructionThinking };
+  // text-only judgements (what an instruction means, which reaction folder fits a punchline) use the instruction model
+  if (purpose === 'instruction_interpretation' || purpose === 'reaction_suggestion') return { model: s.instructionModel, thinking: s.instructionThinking };
   return { model: s.verifyModel, thinking: s.verifyThinking };
 }
 

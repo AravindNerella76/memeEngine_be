@@ -11,7 +11,7 @@ import {
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { randomUUID } from 'crypto';
-import { loadImage } from '@napi-rs/canvas';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
 import * as path from 'path';
 import * as fs from 'fs';
 import { LayoutEngineService, ComputedMemeLayout } from './layout-engine.service';
@@ -46,6 +46,19 @@ import { safeFetch } from '../security/safe-fetch';
 import { getConfig } from '../config/app-config';
 import { sha256 } from '../discovery/image-fingerprint';
 import { buildRightsInfo, classifyLicense } from '../discovery/rights';
+import { ReactionLibraryService } from './reaction-library.service';
+
+/** A smaller JPEG data URL of a rendered meme (previews to choose from do not need full size). */
+async function shrinkJpeg(jpeg: Buffer, width: number): Promise<string> {
+  const img = await loadImage(jpeg);
+  if (img.width <= width) return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+  const h = Math.round((img.height * width) / img.width);
+  const c = createCanvas(width, h);
+  const x = c.getContext('2d');
+  x.imageSmoothingQuality = 'high';
+  x.drawImage(img, 0, 0, width, h);
+  return `data:image/jpeg;base64,${c.toBuffer('image/jpeg', 82).toString('base64')}`;
+}
 
 export interface GenerateMemeInput {
   content: MemeContent;
@@ -85,7 +98,9 @@ export class MemeEngineService implements OnModuleInit {
     @Optional() private readonly selection?: ImageSelectionService,
     /** Makes the gallery's small copies as soon as a meme is saved (absent in unit tests: they are then made on first view). */
     @Optional() private readonly thumbnails?: ThumbnailService,
-    @Optional() @InjectModel(MemeImage.name) private readonly memeImageModel?: Model<MemeImageDocument>
+    @Optional() @InjectModel(MemeImage.name) private readonly memeImageModel?: Model<MemeImageDocument>,
+    /** The owner's reaction pictures, for swapping a meme's reaction (absent in unit tests that do not need it). */
+    @Optional() private readonly reactionLibrary?: ReactionLibraryService
   ) {}
 
   onModuleInit() {
@@ -879,6 +894,131 @@ export class MemeEngineService implements OnModuleInit {
     }
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Reaction swap ("try other reactions"): the same meme with another picture from the reaction library
+  // ---------------------------------------------------------------------------------------------
+
+  private requireLibrary(): ReactionLibraryService {
+    if (!this.reactionLibrary) throw new BadRequestException('The reaction library is not available.');
+    return this.reactionLibrary;
+  }
+
+  /**
+   * The meme with each of several library pictures as its reaction, rendered in memory side by side (nothing saved).
+   * Each preview is shrunk to `width` pixels wide: they are for choosing, not for posting.
+   */
+  async previewReactionChanges(memeId: string, imageIds: string[], width = 540): Promise<{ previews: Array<{ imageId: string; image: string | null; error?: string }> }> {
+    const lib = this.requireLibrary();
+    const meme = await this.getMemeById(memeId);
+    const design = this.normalizeDesign(plain(meme.design));
+    delete (design as any).reactionFraming; // the owner's framing belongs to the current picture
+    const layout: LayoutConfiguration = plain(meme.layout);
+    const content: MemeContent = plain(meme.content);
+    const base = this.approveAssets(JSON.parse(JSON.stringify(plain(meme.assets))));
+    const previews: Array<{ imageId: string; image: string | null; error?: string }> = [];
+    for (const imageId of imageIds) {
+      try {
+        const { data } = await lib.bytes(imageId, 'file');
+        const pic = await loadImage(data);
+        const loader = async (p: string) => (p === `library:${imageId}` ? pic : loadImage(p));
+        const assets: MemeAssets = {
+          subjectImages: base.subjectImages.map(a => ({ ...a })),
+          reactionImage: { ...(base.reactionImage || ({ id: 'reaction', originalName: 'reaction', filename: 'reaction', mimeType: 'image/jpeg', role: 'reaction_punchline', orderIndex: 99 } as UploadedAsset)), path: `library:${imageId}`, focalX: undefined, focalY: undefined }
+        };
+        const ratios = await this.measureAssets(assets, loader);
+        const { render } = await layoutAndRender(this.layoutEngine, this.canvasRenderer, design, layout, content, assets, ratios, { formats: ['jpeg'], loadImage: loader });
+        previews.push({ imageId, image: await shrinkJpeg(render.jpegBuffer, width) });
+      } catch (err: any) {
+        previews.push({ imageId, image: null, error: err instanceof NotFoundException ? 'That picture is no longer in the library.' : String(err?.message || err).slice(0, 200) });
+      }
+    }
+    return { previews };
+  }
+
+  /**
+   * Puts a library picture in the reaction panel as the next version. Text, subject pictures and style stay; the
+   * picture is framed automatically (the owner's earlier framing was for the old picture). Older versions are untouched.
+   */
+  async applyReactionChange(memeId: string, imageId: string, baseVersion?: number): Promise<MemeDocument> {
+    const lib = this.requireLibrary();
+    if (this.replacing.has(memeId)) throw new ConflictException('A change to this meme is already being applied.');
+    this.replacing.add(memeId);
+    let written: string | null = null;
+    try {
+      const meme = await this.getMemeById(memeId);
+      if (baseVersion !== undefined && baseVersion !== (meme.currentVersion || 1)) {
+        throw new ConflictException('This meme has changed since you opened it. Reload the page and try again.');
+      }
+      const assets = this.approveAssets(JSON.parse(JSON.stringify(plain(meme.assets))));
+      const file = await lib.materialize(imageId, UPLOADS_ROOT);
+      written = file.filePath;
+      const fileSha = sha256(await fs.promises.readFile(file.filePath));
+      const prev = assets.reactionImage;
+      if (prev?.sha256 && prev.sha256 === fileSha) throw new UnprocessableEntityException('This meme already uses that reaction picture.');
+
+      const reaction: UploadedAsset = {
+        id: randomUUID(),
+        originalName: `${file.category || 'library'} (reaction library)`,
+        filename: file.filename,
+        path: file.filePath,
+        mimeType: file.mimeType,
+        role: 'reaction_punchline',
+        orderIndex: prev?.orderIndex ?? 99,
+        ...(prev?.label ? { label: prev.label } : {}),
+        sha256: fileSha,
+        sourceType: 'user_upload',
+        selectedBy: 'user'
+      };
+      const newAssets = this.approveAssets({ subjectImages: assets.subjectImages, reactionImage: reaction });
+      const design = this.normalizeDesign(plain(meme.design));
+      delete (design as any).reactionFraming;
+      const layout: LayoutConfiguration = plain(meme.layout);
+      const content: MemeContent = plain(meme.content);
+      const ratios = await this.measureAssets(newAssets);
+      const { computed, render } = await this.layoutAndRender(design, layout, content, newAssets, ratios);
+      if (computed.reactionBox) layout.reactionHeightRatio = Math.round((computed.reactionBox.height / computed.canvasHeight) * 1000) / 1000;
+
+      const nextVersion = Math.max(meme.currentVersion || 1, ...(meme.versions || []).map(v => v.versionNumber || 0)) + 1;
+      const outputs = this.writeOutputs(memeId, nextVersion, render, newAssets.subjectImages);
+      const folder = file.category ? `"${file.category}"` : 'your';
+      const change: ImageChangeRecord = {
+        slot: 0, // 0 = the reaction panel (subject pictures are 1..n)
+        at: new Date().toISOString(),
+        sourceType: 'user_upload',
+        previous: { assetId: prev?.id, filename: prev?.filename, sha256: prev?.sha256, sourceType: prev?.sourceType },
+        replacement: { assetId: reaction.id, filename: reaction.filename, originalName: reaction.originalName, sha256: fileSha, width: reaction.width, height: reaction.height }
+      };
+      meme.currentVersion = nextVersion;
+      meme.assets = newAssets as any;
+      meme.design = design as any;
+      meme.layout = layout as any;
+      meme.outputPaths = outputs.outputPaths;
+      meme.outputUrls = outputs.outputUrls;
+      meme.versions.push({
+        versionNumber: nextVersion,
+        instruction: 'Changed the reaction picture',
+        createdAt: new Date(),
+        design,
+        layout,
+        content,
+        ...outputs,
+        appliedChanges: [`Reaction picture replaced with one from ${folder} folder of the reaction library`],
+        interpreter: 'reaction_swap',
+        assets: JSON.parse(JSON.stringify(newAssets)),
+        imageChanges: [change]
+      } as any);
+      const saved = await meme.save();
+      written = null; // the version owns the file now
+      lib.markUsed(imageId).catch(() => undefined);
+      return saved;
+    } catch (e) {
+      if (written) safeDeleteFile(written, UPLOADS_ROOT);
+      throw e;
+    } finally {
+      this.replacing.delete(memeId);
+    }
+  }
+
   /**
    * A real preview of a meme being built by hand: laid out and rendered exactly as it will be, in memory. Nothing is
    * saved (no record, no file), so trying a change costs nothing and leaves nothing behind in My Memes.
@@ -926,6 +1066,8 @@ export class MemeEngineService implements OnModuleInit {
     for (const v of meme.versions) {
       if (v.outputPaths?.png) outputFiles.add(v.outputPaths.png);
       if (v.outputPaths?.jpeg) outputFiles.add(v.outputPaths.jpeg);
+      const video = plain((v as any).video);
+      if (typeof video?.path === 'string') outputFiles.add(video.path);
     }
     if (meme.outputPaths?.png) outputFiles.add(meme.outputPaths.png);
     if (meme.outputPaths?.jpeg) outputFiles.add(meme.outputPaths.jpeg);

@@ -51,6 +51,17 @@ import { ReactionController } from './controllers/reaction.controller';
 import { VisionCliRunner } from './vision/vision-cli.runner';
 import { ProviderUsageRecord, ProviderUsageSchema, ProviderUsageService } from './discovery/provider-usage';
 import { getConfig } from './config/app-config';
+import { ScheduledPost, ScheduledPostSchema } from './schemas/scheduled-post.schema';
+import { MediaInsight, MediaInsightSchema } from './schemas/media-insight.schema';
+import { ExpoPushDevice, ExpoPushDeviceSchema } from './schemas/push.schemas';
+import { ScheduleController } from './controllers/schedule.controller';
+import { VideoController } from './controllers/video.controller';
+import { InsightsController } from './controllers/insights.controller';
+import { ReactionSwapController } from './controllers/reaction-swap.controller';
+import { PostSchedulerService } from './services/post-scheduler.service';
+import { VideoService } from './services/video.service';
+import { InsightsService } from './services/insights.service';
+import { ReactionIntelligenceService } from './services/reaction-intelligence.service';
 
 @Module({
   imports: [
@@ -70,7 +81,10 @@ import { getConfig } from './config/app-config';
       { name: ReactionImage.name, schema: ReactionImageSchema },
       { name: MemeImage.name, schema: MemeImageSchema },
       { name: PushDevice.name, schema: PushDeviceSchema },
-      { name: PushKeys.name, schema: PushKeysSchema }
+      { name: PushKeys.name, schema: PushKeysSchema },
+      { name: ExpoPushDevice.name, schema: ExpoPushDeviceSchema },
+      { name: ScheduledPost.name, schema: ScheduledPostSchema },
+      { name: MediaInsight.name, schema: MediaInsightSchema }
     ])
   ],
   controllers: [
@@ -87,7 +101,11 @@ import { getConfig } from './config/app-config';
     FormatController,
     ReactionController,
     PushController,
-    ImageConvertController
+    ImageConvertController,
+    ScheduleController,
+    VideoController,
+    InsightsController,
+    ReactionSwapController
   ],
   providers: [
     AuthService,
@@ -117,7 +135,11 @@ import { getConfig } from './config/app-config';
     WhatsAppCredentialsService,
     PushService,
     SignInAlertService,
-    HealthService
+    HealthService,
+    PostSchedulerService,
+    VideoService,
+    InsightsService,
+    ReactionIntelligenceService
   ],
 })
 export class AppModule {}

@@ -5,7 +5,23 @@ import * as webpush from 'web-push';
 import { getConfig } from '../config/app-config';
 import { AuthService } from '../auth/auth.service';
 import { describeDevice } from '../auth/device';
-import { PushDevice, PushDeviceDocument, PushKeys, PushKeysDocument, PushKind, PUSH_KINDS } from '../schemas/push.schemas';
+import { ExpoPushDevice, ExpoPushDeviceDocument, PushDevice, PushDeviceDocument, PushKeys, PushKeysDocument, PushKind, PUSH_KINDS } from '../schemas/push.schemas';
+import { EXPO_TOKEN_RE } from '../security/request-validation';
+
+/** Expo's push service (the only address phone notifications are sent to). */
+export const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
+
+type ExpoFetch = (body: unknown[], accessToken?: string) => Promise<{ status: number; body: any }>;
+
+const defaultExpoFetch: ExpoFetch = async (messages, accessToken) => {
+  const res = await fetch(EXPO_PUSH_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'Accept-Encoding': 'gzip, deflate', ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) },
+    body: JSON.stringify(messages),
+    signal: AbortSignal.timeout(10_000)
+  });
+  return { status: res.status, body: await res.json().catch(() => ({})) };
+};
 import { InstagramTokenService } from './instagram-token.service';
 import { AdaptationJobService } from './adaptation-job.service';
 import type { JobView } from '../jobs/adaptation-progress';
@@ -66,8 +82,99 @@ export class PushService implements OnModuleInit {
     @InjectModel(PushKeys.name) private readonly keyModel: Model<PushKeysDocument>,
     private readonly auth: AuthService,
     @Optional() private readonly crypto?: InstagramTokenService,
-    @Optional() private readonly jobs?: AdaptationJobService
+    @Optional() private readonly jobs?: AdaptationJobService,
+    /** Phones with the mobile app (absent in older tests: then only browsers are told). */
+    @Optional() @InjectModel(ExpoPushDevice.name) private readonly expoDevices?: Model<ExpoPushDeviceDocument>
   ) {}
+
+  /** Test hook: replaces the call to Expo's push service. */
+  expoFetch: ExpoFetch = defaultExpoFetch;
+
+  // ---- phones (Expo) ---------------------------------------------------------------------------
+
+  /** The mobile app allowed notifications on this phone. Registering again updates it (and moves it to this sign-in). */
+  async registerExpo(input: { token: string; platform: 'ios' | 'android' | 'other'; deviceName: string; kinds?: unknown }, sessionHash: string): Promise<{ id: string; kinds: PushKind[] }> {
+    if (!this.expoDevices) throw new BadRequestException('Phone notifications are not available on this server.');
+    if (!EXPO_TOKEN_RE.test(input.token)) throw new BadRequestException({ statusCode: 400, code: 'bad_token', message: 'That is not an Expo push token.' });
+    const chosen = this.cleanKinds(input.kinds);
+    const doc = await this.expoDevices.findOneAndUpdate(
+      { token: input.token },
+      {
+        $set: { sessionHash, platform: input.platform, deviceName: input.deviceName, failures: 0, lastError: '', ...(chosen ? { kinds: chosen } : {}) },
+        $setOnInsert: { token: input.token, ...(chosen ? {} : { kinds: [...PUSH_KINDS] }) }
+      },
+      { upsert: true, new: true }
+    );
+    return { id: String(doc!._id), kinds: doc!.kinds };
+  }
+
+  /** The app signed out or turned notifications off on this phone. */
+  async unregisterExpo(token: string): Promise<boolean> {
+    if (!this.expoDevices || typeof token !== 'string' || !EXPO_TOKEN_RE.test(token)) return false;
+    const r = await this.expoDevices.deleteOne({ token }).catch(() => ({ deletedCount: 0 }));
+    return (r.deletedCount || 0) > 0;
+  }
+
+  /** Delivers to phones through Expo (in batches of 100, Expo's limit). Phones Expo says are gone are forgotten. */
+  private async sendExpo(kind: PushKind, msg: PushMessage, onlyId?: string): Promise<PushSendResult> {
+    const out: PushSendResult = { sent: 0, removed: 0, failed: 0 };
+    if (!this.expoDevices) return out;
+    let rows: ExpoPushDeviceDocument[];
+    try {
+      rows = await this.expoDevices.find(onlyId ? { _id: onlyId } : { kinds: kind });
+    } catch {
+      return out;
+    }
+    if (!rows.length) return out;
+    const live = await this.liveSet(rows.map(r => r.sessionHash));
+    const targets = rows.filter(r => live.has(r.sessionHash));
+    const urgent = kind === 'security';
+    for (let i = 0; i < targets.length; i += 100) {
+      const batch = targets.slice(i, i + 100);
+      const messages = batch.map(r => ({
+        to: r.token,
+        title: msg.title,
+        body: msg.body,
+        data: { url: msg.url, kind, tag: msg.tag, ...(msg.image ? { image: msg.image } : {}) },
+        sound: 'default',
+        priority: urgent ? 'high' : 'default',
+        channelId: urgent ? 'security' : 'default',
+        ttl: urgent ? 24 * 3600 : 6 * 3600
+      }));
+      let tickets: any[] = [];
+      try {
+        const res = await this.expoFetch(messages, getConfig().push.expoAccessToken);
+        if (res.status >= 400 || !Array.isArray(res.body?.data)) throw new Error(String(res.body?.errors?.[0]?.message || `HTTP ${res.status}`));
+        tickets = res.body.data;
+      } catch (err: any) {
+        out.failed += batch.length;
+        this.logger.warn(`Phone notifications could not be sent: ${String(err?.message || err).slice(0, 200)}`);
+        continue;
+      }
+      await Promise.all(
+        batch.map(async (row, j) => {
+          const t = tickets[j] || {};
+          if (t.status === 'ok') {
+            out.sent++;
+            await this.expoDevices!.updateOne({ _id: row._id }, { $set: { lastSuccessAt: new Date(), failures: 0, lastError: '' } }).catch(() => undefined);
+            return;
+          }
+          if (t.details?.error === 'DeviceNotRegistered') {
+            // the app was removed or its notifications were switched off in the phone's settings
+            out.removed++;
+            await this.expoDevices!.deleteOne({ _id: row._id }).catch(() => undefined);
+            return;
+          }
+          out.failed++;
+          const failures = row.failures + 1;
+          const why = String(t.message || t.details?.error || 'push failed').slice(0, 200);
+          if (failures >= 10) await this.expoDevices!.deleteOne({ _id: row._id }).catch(() => undefined);
+          else await this.expoDevices!.updateOne({ _id: row._id }, { $set: { failures, lastError: why } }).catch(() => undefined);
+        })
+      );
+    }
+    return out;
+  }
 
   async onModuleInit(): Promise<void> {
     this.jobs?.events.on('finished', (view: JobView) => void this.announceJob(view));
@@ -166,26 +273,45 @@ export class PushService implements OnModuleInit {
     const chosen = this.cleanKinds(kinds);
     if (!chosen) throw new BadRequestException({ statusCode: 400, code: 'bad_kinds', message: 'Choose from: ' + PUSH_KINDS.join(', ') });
     const doc = await this.devices.findByIdAndUpdate(id, { $set: { kinds: chosen } }, { new: true }).catch(() => null);
-    return doc ? doc.kinds : null;
+    if (doc) return doc.kinds;
+    const phone = this.expoDevices ? await this.expoDevices.findByIdAndUpdate(id, { $set: { kinds: chosen } }, { new: true }).catch(() => null) : null;
+    return phone ? phone.kinds : null;
   }
 
   async unsubscribe(id: string): Promise<boolean> {
     const r = await this.devices.deleteOne({ _id: id }).catch(() => ({ deletedCount: 0 }));
-    return (r.deletedCount || 0) > 0;
+    if ((r.deletedCount || 0) > 0) return true;
+    const p = this.expoDevices ? await this.expoDevices.deleteOne({ _id: id }).catch(() => ({ deletedCount: 0 })) : { deletedCount: 0 };
+    return (p.deletedCount || 0) > 0;
   }
 
-  async list(): Promise<Array<{ id: string; device: string; kinds: PushKind[]; createdAt: Date; lastSuccessAt: Date | null; failures: number; signedIn: boolean }>> {
+  async list(): Promise<Array<{ id: string; device: string; channel: 'web' | 'phone'; kinds: PushKind[]; createdAt: Date; lastSuccessAt: Date | null; failures: number; signedIn: boolean }>> {
     const rows = await this.devices.find({}).sort({ createdAt: -1 }).lean();
-    const live = await this.liveSet(rows.map(r => r.sessionHash));
-    return rows.map(r => ({
-      id: String(r._id),
-      device: describeDevice(r.userAgent),
-      kinds: r.kinds,
-      createdAt: (r as any).createdAt,
-      lastSuccessAt: r.lastSuccessAt,
-      failures: r.failures,
-      signedIn: live.has(r.sessionHash)
-    }));
+    const phones = this.expoDevices ? await this.expoDevices.find({}).sort({ createdAt: -1 }).lean().catch(() => []) : [];
+    const live = await this.liveSet([...rows.map(r => r.sessionHash), ...phones.map(p => p.sessionHash)]);
+    const platformName = (p: string) => (p === 'ios' ? 'iPhone' : p === 'android' ? 'Android phone' : 'Phone');
+    return [
+      ...rows.map(r => ({
+        id: String(r._id),
+        device: describeDevice(r.userAgent),
+        channel: 'web' as const,
+        kinds: r.kinds,
+        createdAt: (r as any).createdAt,
+        lastSuccessAt: r.lastSuccessAt,
+        failures: r.failures,
+        signedIn: live.has(r.sessionHash)
+      })),
+      ...phones.map(p => ({
+        id: String(p._id),
+        device: `${p.deviceName || platformName(p.platform)} (mobile app)`,
+        channel: 'phone' as const,
+        kinds: p.kinds,
+        createdAt: (p as any).createdAt,
+        lastSuccessAt: p.lastSuccessAt,
+        failures: p.failures,
+        signedIn: live.has(p.sessionHash)
+      }))
+    ];
   }
 
   /** Sessions still signed in. With login switched off there are none to check: every device counts as signed in. */
@@ -201,8 +327,13 @@ export class PushService implements OnModuleInit {
 
   // ---- sending ---------------------------------------------------------------------------------
 
-  /** Sends to every signed-in device that wants this kind (or only to `onlyId`). Never throws. */
+  /** Sends to every signed-in device (browsers and phones) that wants this kind (or only to `onlyId`). Never throws. */
   async send(kind: PushKind, msg: PushMessage, onlyId?: string): Promise<PushSendResult> {
+    const [web, phones] = await Promise.all([this.sendWeb(kind, msg, onlyId), this.sendExpo(kind, msg, onlyId).catch(() => ({ sent: 0, removed: 0, failed: 0 }))]);
+    return { sent: web.sent + phones.sent, removed: web.removed + phones.removed, failed: web.failed + phones.failed };
+  }
+
+  private async sendWeb(kind: PushKind, msg: PushMessage, onlyId?: string): Promise<PushSendResult> {
     const out: PushSendResult = { sent: 0, removed: 0, failed: 0 };
     let keys: { publicKey: string; privateKey: string };
     try {
@@ -253,7 +384,7 @@ export class PushService implements OnModuleInit {
     return out;
   }
 
-  /** For the health page. */
+  /** For the health page (browsers and phones together). */
   async describe(): Promise<{ ready: boolean; problem: string | null; keySource: 'env' | 'database' | null; devices: number; signedInDevices: number; failingDevices: number }> {
     const key = await this.publicKey();
     let devices = 0;

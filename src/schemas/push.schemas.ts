@@ -42,6 +42,41 @@ export class PushDevice {
 }
 export const PushDeviceSchema = SchemaFactory.createForClass(PushDevice);
 
+export type ExpoPushDeviceDocument = ExpoPushDevice & Document;
+
+/**
+ * A phone with the mobile app that allowed notifications. Expo's push service delivers to it (Apple / Google
+ * underneath); the token is what the app was given for this install. Like a browser, it stops receiving when the
+ * sign-in that registered it ends.
+ */
+@Schema({ timestamps: true, collection: 'push_expo_devices' })
+export class ExpoPushDevice {
+  @Prop({ required: true, unique: true, index: true })
+  token: string;
+
+  @Prop({ required: true, index: true })
+  sessionHash: string;
+
+  @Prop({ type: String, default: 'other' })
+  platform: 'ios' | 'android' | 'other';
+
+  @Prop({ type: String, default: '' })
+  deviceName: string;
+
+  @Prop({ type: [String], default: () => [...PUSH_KINDS] })
+  kinds: PushKind[];
+
+  @Prop({ type: Date, default: null })
+  lastSuccessAt: Date | null;
+
+  @Prop({ type: Number, default: 0 })
+  failures: number;
+
+  @Prop({ type: String, default: '' })
+  lastError: string;
+}
+export const ExpoPushDeviceSchema = SchemaFactory.createForClass(ExpoPushDevice);
+
 /** The server's own key pair for signing pushes (VAPID). Made once; the private half is stored encrypted. */
 @Schema({ timestamps: true, collection: 'push_keys' })
 export class PushKeys {

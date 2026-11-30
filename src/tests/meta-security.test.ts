@@ -17,6 +17,11 @@ describe('tunnel path guard', () => {
     assert.equal(isTunnelPathAllowed('POST', '/api/whatsapp/webhook'), true);
     assert.equal(isTunnelPathAllowed('GET', '/api/instagram/auth/callback'), true);
     assert.equal(isTunnelPathAllowed('GET', '/output/abc.jpeg'), true);
+    // Meta downloads a Reel's video from the same place as the pictures; nothing else there is reachable
+    assert.equal(isTunnelPathAllowed('GET', '/output/meme_abc_v2_reel.mp4'), true);
+    assert.equal(isTunnelPathAllowed('POST', '/output/meme_abc_v2_reel.mp4'), false);
+    assert.equal(isTunnelPathAllowed('GET', '/output/x.mp4.exe'), false);
+    assert.equal(isTunnelPathAllowed('GET', '/output/sub/x.mp4'), false);
     assert.equal(isTunnelPathAllowed('POST', '/api/instagram/publish'), false);
     assert.equal(isTunnelPathAllowed('DELETE', '/api/instagram/account'), false);
     assert.equal(isTunnelPathAllowed('PUT', '/api/settings'), false);

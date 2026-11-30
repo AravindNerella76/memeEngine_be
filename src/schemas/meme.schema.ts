@@ -277,6 +277,14 @@ export class MemeVersionRecordSchema {
   /** Direct Instagram publishing record for this specific version */
   @Prop({ type: Object })
   instagramPublish?: Record<string, unknown>;
+
+  /** This version's video published as a Reel (separate from the picture post: both may exist) */
+  @Prop({ type: Object })
+  instagramReel?: Record<string, unknown>;
+
+  /** The video made from this version (MP4 for Reels / WhatsApp Status): { path, url, style, seconds, bytes, createdAt } */
+  @Prop({ type: Object })
+  video?: Record<string, unknown>;
 }
 
 @Schema({ timestamps: true })
@@ -323,6 +331,10 @@ export class Meme {
   /** Direct Instagram publishing record */
   @Prop({ type: Object })
   instagramPublish?: Record<string, any>;
+
+  /** Latest Reel published from this meme (any version) */
+  @Prop({ type: Object })
+  instagramReel?: Record<string, any>;
 }
 
 export const MemeSchema = SchemaFactory.createForClass(Meme);

@@ -8,7 +8,8 @@ import { MulterUploadedFile, discardUploads, flattenUploads, uploadOptions, veri
 import { DesignProfileService } from '../design/design-profile.service';
 import { resolveRenderStyle } from '../design/render-style';
 import { analyzeReactionImage, reactionPanelHeight } from '../services/reaction-framing';
-import { Errors, REACTION_PAGE_DEFAULT, isReactionId, normalizeCategory, normalizeTags, validateReactionBulk, validateReactionPatch, validateReactionQuery } from '../security/request-validation';
+import { Errors, REACTION_PAGE_DEFAULT, isReactionId, normalizeCategory, normalizeTags, validateAutoTagBody, validateReactionBulk, validateReactionPatch, validateReactionQuery, validateSuggestBody } from '../security/request-validation';
+import { ReactionIntelligenceService } from '../services/reaction-intelligence.service';
 import { sanitizeDisplayName } from '../security/path-guard';
 
 const notFound = () => new NotFoundException('That picture is no longer in the library.');
@@ -28,7 +29,8 @@ export interface ReactionUploadResult {
 export class ReactionController {
   constructor(
     private readonly library: ReactionLibraryService,
-    private readonly profiles: DesignProfileService
+    private readonly profiles: DesignProfileService,
+    private readonly intelligence: ReactionIntelligenceService
   ) {}
 
   /** One page of pictures. ?category=&search=&sort=newest|recent|used&limit=&skip= */
@@ -115,6 +117,35 @@ export class ReactionController {
     } finally {
       discardUploads(uploaded);
     }
+  }
+
+  /**
+   * Pictures that fit a punchline, best first, each with the reason: { punchline, headline?, context?, limit?, excludeIds? }.
+   * Uses the AI when it is available (which folders and moods fit), the punchline's words otherwise.
+   */
+  @Post('suggest')
+  @HttpCode(200)
+  suggest(@Body() body: unknown) {
+    return this.intelligence.suggest(validateSuggestBody(body));
+  }
+
+  /** Auto-tagging progress (moods, situation words and printed text the AI sees in each picture). */
+  @Get('auto-tag')
+  autoTagStatus() {
+    return this.intelligence.status();
+  }
+
+  /** Starts auto-tagging in the background: { ids?, onlyUntagged? (default true) }. Returns at once with the progress. */
+  @Post('auto-tag')
+  @HttpCode(202)
+  autoTag(@Body() body: unknown) {
+    return this.intelligence.startTagging(validateAutoTagBody(body));
+  }
+
+  @Post('auto-tag/stop')
+  @HttpCode(200)
+  stopAutoTag() {
+    return this.intelligence.stopTagging();
   }
 
   /** Several pictures at once: { action: "move", ids, category } or { action: "delete", ids }. */
