@@ -72,6 +72,13 @@ export class WhatsAppSession {
   @Prop({ type: String, default: null })
   reactionMimeType: string | null;
 
+  /** The right-hand reaction picture of a two-reaction page layout. */
+  @Prop({ type: String, default: null })
+  reactionImagePath2: string | null;
+
+  @Prop({ type: String, default: null })
+  reactionMimeType2: string | null;
+
   @Prop({ type: String, default: null })
   punchline: string | null;
 
@@ -107,6 +114,10 @@ export class WhatsAppSession {
   /** Exact number of subject images the chosen saved layout needs (null = free choice, 'done' to finish). */
   @Prop({ type: Number, default: null })
   manualSlotCount: number | null;
+
+  /** Ready-made page layout chosen for the manual flow (design/page-layouts.ts), null = none. */
+  @Prop({ type: String, default: null })
+  manualPresetId: string | null;
 
   /** Layout just learned from an example, waiting for the user to name it. */
   @Prop({ type: String, default: null })

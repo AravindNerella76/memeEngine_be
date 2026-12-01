@@ -17,6 +17,7 @@ import { InstagramPublisherService } from './instagram-publisher.service';
 import { MemeEngineService } from './meme-engine.service';
 import { ImageSelectionService } from './image-selection.service';
 import { FormatLibraryService, FormatSummary } from './format-library.service';
+import { PAGE_LAYOUTS, pageLayout } from '../design/page-layouts';
 import { WhatsAppCredentialsService } from './whatsapp-credentials.service';
 import { validateUploadPayload } from '../security/request-validation';
 import type { UploadedAsset } from '../types/meme.types';
@@ -144,6 +145,22 @@ type ReactionNext = 'viral' | 'manual' | 'swap';
 
 /** A picture to send: its bytes (in memory or on disk) to upload, and its public address as the fallback. */
 type OutgoingPicture = { buffer?: Buffer; filePath?: string; mimeType?: string; url: string };
+
+/**
+ * The words sent with a picture. A picture sent as a file ("document", original quality) comes with its file name filled
+ * in as the caption ("Screenshot_2026-11-24-03-16-25-64_1c3376…"): that is not a label or a punchline, so it is dropped.
+ */
+export function captionOf(media: { caption?: unknown; filename?: unknown }): string {
+  const caption = String(media.caption || '').trim();
+  if (!caption) return '';
+  const file = String(media.filename || '').trim();
+  const bare = (f: string) => f.replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
+  if (file && bare(caption) === bare(file)) return '';
+  // what phones and apps name pictures: one long "word" of letters, digits, _ and - (Screenshot_2026-11-24-03-16-25,
+  // IMG_20261124_031625, PXL_20261124…), maybe with an extension. A real caption has spaces, or is short.
+  if (/^[\w\-]{18,}(\.[a-z0-9]{2,5})?$/i.test(caption) && /[_\d]/.test(caption)) return '';
+  return caption;
+}
 
 @Injectable()
 export class WhatsAppService {
@@ -735,7 +752,7 @@ export class WhatsAppService {
     // Pictures: compressed photos ("image"), original-quality files ("document": JPG/PNG/WebP/HEIC/PDF)
     if (type === 'image' || type === 'document') {
       const media = message[type] || {};
-      await this.receiveImage(session, from, { mediaId: media.id }, String(media.caption || '').trim(), type === 'image');
+      await this.receiveImage(session, from, { mediaId: media.id }, captionOf(media), type === 'image');
       return;
     }
 
@@ -1780,7 +1797,8 @@ export class WhatsAppService {
     const layouts = await this.formats.list();
     const rows = [
       ...WhatsAppService.MANUAL_TYPE_TITLES.map((title, i) => ({ id: this.tapId(session, String(i + 1)), title })),
-      ...layouts.map((l, i) => ({ id: this.tapId(session, String(WhatsAppService.MANUAL_TYPES.length + i + 1)), title: l.name || l.displayName, description: l.description }))
+      ...PAGE_LAYOUTS.map((p, i) => ({ id: this.tapId(session, String(WhatsAppService.MANUAL_TYPES.length + i + 1)), title: p.name, description: p.description })),
+      ...layouts.map((l, i) => ({ id: this.tapId(session, String(WhatsAppService.MANUAL_TYPES.length + PAGE_LAYOUTS.length + i + 1)), title: l.name || l.displayName, description: l.description }))
     ];
     const sent = rows.length <= 10 && (await this.sendListMessage(from, '✏️ *Manual meme*\n\nPick a layout. Send *skip* for the default; *Reset* cancels anytime.', 'Choose layout', rows));
     if (!sent) await this.sendTextMessage(from, this.manualTypePrompt(layouts));
@@ -1791,8 +1809,13 @@ export class WhatsAppService {
       `✏️ *Manual meme*\n\n` +
       `Pick a layout (send the number):\n` +
       WhatsAppService.MANUAL_TYPE_TITLES.map((t, i) => `${['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'][i]} ${t}\n`).join('') +
+      `\n📰 *Page layouts:*\n` +
+      PAGE_LAYOUTS.map((p, i) => `${WhatsAppService.MANUAL_TYPES.length + i + 1}. *${p.name}* — ${p.description}`).join('\n') +
+      `\n` +
       (layouts.length
-        ? `\n📐 *Your saved layouts:*\n` + layouts.map((l, i) => `${WhatsAppService.MANUAL_TYPES.length + i + 1}. ${l.name ? `*${l.name}*` : `_${l.displayName}_`} — ${l.description}`).join('\n') + `\n`
+        ? `\n📐 *Your saved layouts:*\n` +
+          layouts.map((l, i) => `${WhatsAppService.MANUAL_TYPES.length + PAGE_LAYOUTS.length + i + 1}. ${l.name ? `*${l.name}*` : `_${l.displayName}_`} — ${l.description}`).join('\n') +
+          `\n`
         : '') +
       `\nSend *skip* for the default. *Reset* cancels anytime.`
     );
@@ -1807,17 +1830,23 @@ export class WhatsAppService {
       case 'MANUAL_TYPE': {
         const builtIn = WhatsAppService.MANUAL_TYPES;
         const n = Number(text.trim());
-        const saved = Number.isInteger(n) && n > builtIn.length ? await this.formats.getByPosition(n - builtIn.length) : null;
+        const before = builtIn.length + PAGE_LAYOUTS.length;
+        const preset = Number.isInteger(n) && n > builtIn.length && n <= before ? PAGE_LAYOUTS[n - builtIn.length - 1] : null;
+        const saved = Number.isInteger(n) && n > before ? await this.formats.getByPosition(n - before) : null;
         if (this.isSkip(text)) {
           session.manualMemeType = builtIn[0];
         } else if (Number.isInteger(n) && n >= 1 && n <= builtIn.length) {
           session.manualMemeType = builtIn[n - 1];
+        } else if (preset) {
+          session.manualMemeType = preset.memeType;
+          session.manualPresetId = preset.id;
+          session.manualSlotCount = preset.slots;
         } else if (saved) {
           session.manualMemeType = saved.memeType;
           session.manualFormatId = saved.formatId;
           session.manualSlotCount = saved.slotCount;
         } else {
-          const total = builtIn.length + (await this.formats.list()).length;
+          const total = before + (await this.formats.list()).length;
           await this.sendTextMessage(from, `Please send a number from 1 to ${total}, or *skip*.`);
           return;
         }
@@ -1856,11 +1885,16 @@ export class WhatsAppService {
             await this.sendTextMessage(from, `This layout needs *${session.manualSlotCount}* images and I have ${session.manualSubjects.length}. Please send ${session.manualSlotCount - session.manualSubjects.length} more.`);
             return;
           }
+          const minimum = pageLayout(session.manualPresetId)?.minSlots || 1;
+          if (session.manualSubjects.length < minimum) {
+            await this.sendTextMessage(from, `This layout needs at least *${minimum}* images. Please send ${minimum - session.manualSubjects.length} more.`);
+            return;
+          }
           session.state = 'MANUAL_REACTION';
           await session.save();
           const framingNote = session.manualSubjectFit === 'contain' ? ' (Framing: *Fit Whole Image*)' : '';
           await this.sendSubjectSheet(session, from);
-          await this.sendTextMessage(from, `🎭 ${session.manualSubjects.length} subject image(s) saved${framingNote}. Now send the *reaction image* (a caption becomes the punchline).` + (await this.libraryHint()));
+          await this.sendTextMessage(from, `🎭 ${session.manualSubjects.length} subject image(s) saved${framingNote}. ${this.reactionAsk(session)}` + (await this.libraryHint()));
           return;
         }
         await this.sendTextMessage(from, 'Send a subject image, or *done* when you have sent them all.');
@@ -1869,7 +1903,7 @@ export class WhatsAppService {
       case 'MANUAL_REACTION':
         // the order and the captions can still be fixed after the last picture
         if (await this.subjectOrderCommand(session, from, text)) return;
-        await this.sendTextMessage(from, 'Please send the *reaction image*. (To change the subject pictures: *order 2 1 3 4*, *labels A | B | C*, or *show*.)' + (await this.libraryHint()));
+        await this.sendTextMessage(from, `${this.reactionAsk(session)} (To change the subject pictures: *order 2 1 3 4*, *labels A | B | C*, or *show*.)` + (await this.libraryHint()));
         return;
       case 'MANUAL_PUNCHLINE':
         session.punchline = text;
@@ -1885,7 +1919,8 @@ export class WhatsAppService {
     caption: string
   ): Promise<void> {
     if (session.state === 'MANUAL_SUBJECTS') {
-      const cap = session.manualSlotCount || WhatsAppService.MAX_MANUAL_SUBJECTS;
+      const preset = pageLayout(session.manualPresetId);
+      const cap = session.manualSlotCount || preset?.maxSlots || WhatsAppService.MAX_MANUAL_SUBJECTS;
       if ((session.manualSubjects?.length || 0) >= cap) {
         await this.sendTextMessage(from, `Maximum of ${cap} subject images reached. ${session.manualSlotCount ? 'Now send the *reaction image*.' : 'Send *done*.'}`);
         return;
@@ -1898,7 +1933,8 @@ export class WhatsAppService {
       if (['fit', 'contain', 'nocrop', 'no crop'].includes(lowerCaption)) {
         session.manualSubjectFit = 'contain';
         await session.save();
-      } else if (!session.manualSubjectFit) {
+      } else if (!session.manualSubjectFit && !preset) {
+        // (a page layout's slots are made for ordinary photos: no automatic switch to showing pictures whole)
         let w = downloaded.width || 0;
         let h = downloaded.height || 0;
         if (!w || !h) {
@@ -1935,11 +1971,16 @@ export class WhatsAppService {
         session.state = 'MANUAL_REACTION';
         await session.save();
         await this.sendSubjectSheet(updated || session, from);
-        await this.sendTextMessage(from, `${added} That is all ${n} images.\n🎭 Now send the *reaction image* (a caption becomes the punchline).` + (await this.libraryHint()));
+        await this.sendTextMessage(from, `${added} That is all ${n} images.\n🎭 ${this.reactionAsk(session)}` + (await this.libraryHint()));
         return;
       }
       if (session.manualSlotCount) await this.sendTextMessage(from, `${added} ${session.manualSlotCount - n} more to go.`);
       else await this.ask(session, from, `${added} Send more, or *done*.`, [{ word: 'done', title: '✅ Done' }]);
+      return;
+    }
+
+    if ((session.state === 'MANUAL_REACTION' || session.state === 'MANUAL_PUNCHLINE') && pageLayout(session.manualPresetId)?.reactions === 2) {
+      await this.addPairedReaction(session, from, downloaded, caption);
       return;
     }
 
@@ -2007,6 +2048,20 @@ export class WhatsAppService {
 
       // A saved layout brings its grid and proportions; style (fonts, colours) still comes from Settings
       let finalLayout = layout;
+      const preset = pageLayout(session.manualPresetId);
+      if (preset) finalLayout = { ...layout, memeType: preset.memeType, ...preset.layout(subjects.length) } as typeof layout;
+      const reactionImage2: UploadedAsset | undefined =
+        preset?.reactions === 2 && session.reactionImagePath2
+          ? {
+              id: randomUUID(),
+              originalName: path.basename(session.reactionImagePath2),
+              filename: path.basename(session.reactionImagePath2),
+              path: session.reactionImagePath2,
+              mimeType: session.reactionMimeType2 || 'image/jpeg',
+              role: 'reaction_punchline',
+              orderIndex: 100
+            }
+          : undefined;
       if (session.manualFormatId) {
         const saved = await this.formats.get(session.manualFormatId);
         if (saved) {
@@ -2017,7 +2072,7 @@ export class WhatsAppService {
 
       const withFraming = session.reactionFraming ? { ...(design || {}), reactionFraming: session.reactionFraming as ReactionFraming } : design;
       const withFit = session.manualSubjectFit ? { ...(withFraming || {}), subjectFit: session.manualSubjectFit } : withFraming;
-      const meme = await this.memeEngine.generateMeme({ content, assets: { subjectImages, reactionImage }, design: withFit as any, layout: finalLayout });
+      const meme = await this.memeEngine.generateMeme({ content, assets: reactionImage2 ? { subjectImages, reactionImage, reactionImage2 } : { subjectImages, reactionImage }, design: withFit as any, layout: finalLayout });
       if (run.cancelled) return; // Reset was sent meanwhile: the meme is saved in the studio, nothing is delivered
       this.noteLibraryUse(session);
       await this.deliverMeme(session, to, meme, session.punchline);
@@ -2251,6 +2306,16 @@ export class WhatsAppService {
       return;
     }
     const back = (session.libraryBack as any) || 'AWAITING_REACTION';
+    if ((back === 'MANUAL_REACTION' || back === 'MANUAL_PUNCHLINE') && pageLayout(session.manualPresetId)?.reactions === 2) {
+      // a two-reaction page layout: the library picture takes the next free side
+      session.state = back;
+      session.libraryBack = null;
+      session.libraryIds = [];
+      await session.save();
+      await this.sendTextMessage(from, `✅ Using your *${file.category || 'library'}* picture.`);
+      await this.addPairedReaction(session, from, file, '');
+      return;
+    }
     session.reactionImagePath = file.filePath;
     session.reactionMimeType = file.mimeType;
     session.reactionLibraryId = id;
@@ -2595,6 +2660,19 @@ export class WhatsAppService {
       return true;
     }
     const all = t.match(/^labels?[:\s]+(.+)$/is);
+    if (all && n && pageLayout(session.manualPresetId)?.rowCaptions) {
+      // one caption per row of two: it goes on the row's left picture
+      const rows = Math.ceil(n / 2);
+      const parts = all[1].split(/\s*\|\s*|\n+/).map(x => x.trim());
+      parts.slice(0, rows).forEach((v, r) => {
+        subjects[2 * r].label = !v || v === '-' ? undefined : v;
+        if (subjects[2 * r + 1]) subjects[2 * r + 1].label = undefined;
+      });
+      session.markModified('manualSubjects');
+      await session.save();
+      await this.sendSubjectSheet(session, from, parts.length > rows ? `✅ Row captions set (you sent ${parts.length}, there are ${rows} rows: the extra ones were left out).` : '✅ Row captions set.');
+      return true;
+    }
     if (all && n) {
       const parts = all[1].split(/\s*\|\s*|\n+/).map(x => x.trim());
       parts.slice(0, n).forEach((v, i) => (subjects[i].label = !v || v === '-' ? undefined : v));
@@ -2615,14 +2693,18 @@ export class WhatsAppService {
       const sheet = await renderSheet(tiles, {
         title: 'Your pictures, in meme order',
         subtitle: 'left to right, top to bottom',
-        columns: subjects.length === 4 ? 2 : Math.min(subjects.length, 3)
+        columns: subjects.length === 4 || pageLayout(session.manualPresetId)?.rowCaptions ? 2 : Math.min(subjects.length, 3)
       });
+      const rowCaptions = pageLayout(session.manualPresetId)?.rowCaptions;
+      const rowLabels = Array.from({ length: Math.ceil(subjects.length / 2) }, (_, r) => subjects[2 * r].label || subjects[2 * r + 1]?.label || `ROW ${r + 1}`);
       const url = await this.writeSheet(sheet);
       const caption =
         (heading ? `${heading}\n` : '') +
         `This is the order they go in the meme.\n` +
         `Wrong order? Reply *order ${subjects.map((_, i) => subjects.length - i).join(' ')}* (the numbers in the new order).\n` +
-        `Labels: *labels ${subjects.map((s, i) => s.label || `TEXT ${i + 1}`).join(' | ')}*`;
+        (rowCaptions
+          ? `Captions, one per row: *labels ${rowLabels.join(' | ')}*`
+          : `Labels: *labels ${subjects.map((s, i) => s.label || `TEXT ${i + 1}`).join(' | ')}*`);
       const sent = await this.sendPicture(from, { buffer: sheet, mimeType: 'image/jpeg', url }, caption);
       if (!sent) await this.sendTextMessage(from, caption);
     } catch (e: any) {
@@ -2630,11 +2712,61 @@ export class WhatsAppService {
     }
   }
 
+  /** What to send after the subject pictures: one reaction picture, or two for a two-reaction page layout. */
+  private reactionAsk(session: WhatsAppSessionDocument): string {
+    return pageLayout(session.manualPresetId)?.reactions === 2
+      ? 'Now send the *2 reaction pictures*: the left one, then the right one (a caption becomes the punchline).'
+      : 'Now send the *reaction image* (a caption becomes the punchline).';
+  }
+
+  /**
+   * A two-reaction page layout: the first picture is the left one, the second the right one. Both can arrive at the
+   * same moment (separate webhooks), so each one claims its place atomically. A picture after both are in starts the
+   * pair again from the left.
+   */
+  private async addPairedReaction(session: WhatsAppSessionDocument, from: string, downloaded: { filePath: string; mimeType: string }, caption: string): Promise<void> {
+    const words = caption ? { punchline: caption } : {};
+    const fresh = { reactionLibraryId: null, reactionFraming: null };
+    if (session.state === 'MANUAL_PUNCHLINE' && session.reactionImagePath && session.reactionImagePath2) {
+      await this.sessionModel.updateOne(
+        { phoneNumber: from },
+        { $set: { state: 'MANUAL_REACTION', reactionImagePath: null, reactionMimeType: null, reactionImagePath2: null, reactionMimeType2: null } }
+      );
+    }
+    const left = await this.sessionModel.findOneAndUpdate(
+      { phoneNumber: from, reactionImagePath: null },
+      { $set: { reactionImagePath: downloaded.filePath, reactionMimeType: downloaded.mimeType, ...fresh, ...words } },
+      { new: true }
+    );
+    if (left) {
+      await this.sendTextMessage(from, '✅ Left reaction picture saved. Now send the *right* one.');
+      return;
+    }
+    const right = await this.sessionModel.findOneAndUpdate(
+      { phoneNumber: from, reactionImagePath2: null },
+      { $set: { reactionImagePath2: downloaded.filePath, reactionMimeType2: downloaded.mimeType, ...words } },
+      { new: true }
+    );
+    if (!right) {
+      await this.sendTextMessage(from, 'Both reaction pictures are already in. Send the *punchline*, or *Reset* to start over.');
+      return;
+    }
+    await this.sendTextMessage(from, '✅ Right reaction picture saved.');
+    await this.continueAfterReaction(right, from, 'manual', null, {});
+  }
+
   /** Moves the manual flow on, skipping the headline/statement questions a saved layout does not have. */
   private async manualNextStep(session: WhatsAppSessionDocument, from: string, after: 'type' | 'headline' | 'statement'): Promise<void> {
-    const f = session.manualFormatId ? await this.formats.get(session.manualFormatId) : null;
-    if (f && after === 'type') {
-      await this.sendTextMessage(from, `📐 Layout *${f.name || 'Unnamed layout'}*: ${FormatLibraryService.describe(f)}.`);
+    const preset = pageLayout(session.manualPresetId);
+    const f = preset
+      ? { hasHeader: preset.headline, hasStatement: preset.statement }
+      : session.manualFormatId
+        ? await this.formats.get(session.manualFormatId)
+        : null;
+    if (preset && after === 'type') {
+      await this.sendTextMessage(from, `📰 Layout *${preset.name}*: ${preset.description}.`);
+    } else if (f && after === 'type') {
+      await this.sendTextMessage(from, `📐 Layout *${(f as any).name || 'Unnamed layout'}*: ${FormatLibraryService.describe(f as any)}.`);
     }
     let next: 'MANUAL_HEADLINE' | 'MANUAL_STATEMENT' | 'MANUAL_SUBJECTS';
     if (after === 'type') next = !f || f.hasHeader ? 'MANUAL_HEADLINE' : f.hasStatement ? 'MANUAL_STATEMENT' : 'MANUAL_SUBJECTS';
@@ -2649,7 +2781,11 @@ export class WhatsAppService {
     } else {
       await this.sendTextMessage(
         from,
-        session.manualSlotCount
+        preset?.rowCaptions
+          ? `🖼️ Send the *pictures in pairs* (${preset.minSlots} to ${preset.maxSlots}): left, then right, row by row.\n` +
+            `Add a *caption* to the left picture of each pair: it goes across that row.\n` +
+            `Send *done* when all pictures are in. I then show them numbered, so the order and captions can be fixed.`
+          : session.manualSlotCount
           ? `🖼️ Send the *${session.manualSlotCount} subject image${session.manualSlotCount === 1 ? '' : 's'}* in layout order (left to right, top to bottom).\n` +
             `Add a *caption* to an image to use it as its label. I continue by myself after image ${session.manualSlotCount}.`
           : `🖼️ Now send the *subject images* (up to ${WhatsAppService.MAX_MANUAL_SUBJECTS}), in meme order: left to right, top to bottom.\n` +
@@ -2666,6 +2802,8 @@ export class WhatsAppService {
     session.referenceMimeType = null;
     session.reactionImagePath = null;
     session.reactionMimeType = null;
+    session.reactionImagePath2 = null;
+    session.reactionMimeType2 = null;
     session.reactionFraming = null;
     session.reactionLibraryId = null;
     session.libraryBack = null;
@@ -2686,6 +2824,7 @@ export class WhatsAppService {
     session.manualMemeType = null;
     session.manualFormatId = null;
     session.manualSlotCount = null;
+    session.manualPresetId = null;
     session.pendingFormatId = null;
     session.manualHeadline = null;
     session.manualStatement = null;

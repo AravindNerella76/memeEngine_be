@@ -2,6 +2,7 @@ import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post,
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { FormatLibraryService, FormatSummary } from '../services/format-library.service';
 import { ViralAdaptationService } from '../services/viral-adaptation.service';
+import { PAGE_LAYOUTS, pageLayoutSummary } from '../design/page-layouts';
 import { MulterUploadedFile, discardUploads, flattenUploads, uploadOptions, verifyAndNormalizeUploads } from './meme.controller';
 
 const ID_RE = /^[0-9a-f-]{36}$/i;
@@ -14,9 +15,10 @@ export class FormatController {
     private readonly viralAdaptation: ViralAdaptationService
   ) {}
 
+  /** The saved layouts, and the ready-made page layouts (always there, cannot be renamed or deleted). */
   @Get()
-  async list(): Promise<{ formats: FormatSummary[] }> {
-    return { formats: await this.formats.list() };
+  async list(): Promise<{ formats: FormatSummary[]; pageLayouts: ReturnType<typeof pageLayoutSummary>[] }> {
+    return { formats: await this.formats.list(), pageLayouts: PAGE_LAYOUTS.map(pageLayoutSummary) };
   }
 
   /**

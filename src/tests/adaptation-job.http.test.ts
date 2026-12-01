@@ -243,6 +243,34 @@ describe('background adaptation over HTTP', () => {
       assert.equal(preview.calls.length, calls0, 'the engine was never asked');
     });
 
+    it('a page layout chosen by id becomes its structure on the server, with a second reaction picture where it has two', async () => {
+      const calls0 = preview.calls.length;
+      const f = previewForm(2, true, payload({ rest: { layout: { memeType: 'comparison', preset: 'two_reactions' } } }));
+      f.append('reactionImage2', new Blob([new Uint8Array(png(21))], { type: 'image/png' }), 'rx2.png');
+      assert.equal((await send(f)).status, 200);
+      const call = preview.calls[calls0];
+      assert.equal(call.layout.preset, 'two_reactions');
+      assert.equal(call.layout.memeType, 'trending_news', 'the layout decides the type');
+      assert.equal(call.layout.arrangement, 'side_by_side');
+      assert.ok(call.assets.reactionImage2, 'the second reaction picture is passed on');
+
+      // a second reaction picture for a layout with one is not used
+      const g = previewForm(2, true, payload({ rest: { layout: { preset: 'two_captions' } } }));
+      g.append('reactionImage2', new Blob([new Uint8Array(png(22))], { type: 'image/png' }), 'rx2.png');
+      assert.equal((await send(g)).status, 200);
+      assert.equal(preview.calls[calls0 + 1].assets.reactionImage2, undefined);
+    });
+
+    it('refuses a page layout with the wrong number of pictures, an unknown one, and a client-made layout id', async () => {
+      const calls0 = preview.calls.length;
+      const wrong = await send(previewForm(2, true, payload({ rest: { layout: { preset: 'three_band' } } })));
+      assert.equal(wrong.status, 400);
+      assert.match(((await wrong.json()) as any).message, /needs 3 subject images; there are 2/);
+      assert.equal((await send(previewForm(2, true, payload({ rest: { layout: { preset: 'nope' } } })))).status, 400);
+      assert.equal((await send(previewForm(2, true, payload({ rest: { layout: { formatId: '../x' } } })))).status, 400);
+      assert.equal(preview.calls.length, calls0, 'the engine was never asked');
+    });
+
     it('allows two previews at once and asks a third to wait, then recovers', async () => {
       let open!: () => void;
       preview.hold = new Promise<void>(r => (open = r));

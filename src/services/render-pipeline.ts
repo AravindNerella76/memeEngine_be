@@ -50,6 +50,8 @@ export async function layoutAndRender(
       reactionAspectRatio: ratios.reactionAspectRatio,
       subjectAspectRatios: ratios.subjectAspectRatios,
       grid: layoutCfg.grid,
+      statementBand: layoutCfg.statementBand,
+      rowCaptions: layoutCfg.rowCaptions,
       style: layoutStyle
     });
     try {

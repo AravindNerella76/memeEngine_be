@@ -271,7 +271,7 @@ export class CanvasRendererService implements OnModuleInit {
    * `keepNumbers`: a bare number ("4", "1,200", "50%", "₹10") is never the last word of a line; it moves down with the
    * word after it, the way a person sets "4 TRILLION" by hand.
    */
-  wrapText(ctx: SKRSContext2D, text: string, maxWidth: number, keepNumbers = false): string[] {
+  wrapText(ctx: SKRSContext2D, text: string, maxWidth: number, keepNumbers = false, breakLongWords = false): string[] {
     if (!text) return [];
     const resultLines: string[] = [];
     for (const paragraph of text.split('\n')) {
@@ -286,6 +286,7 @@ export class CanvasRendererService implements OnModuleInit {
         }
         words = glued;
       }
+      if (breakLongWords) words = words.flatMap(w => this.splitLongWord(ctx, w, maxWidth));
       if (words.length === 0) continue;
       let currentLine = '';
       for (const word of words) {
@@ -300,6 +301,26 @@ export class CanvasRendererService implements OnModuleInit {
       if (currentLine) resultLines.push(currentLine);
     }
     return resultLines;
+  }
+
+  /**
+   * Last resort for a single word wider than the line (a file name, a long tag): it is broken into pieces that fit, at
+   * letter boundaries (whole grapheme clusters, so Telugu letters and emoji are never split). No character changes.
+   */
+  private splitLongWord(ctx: SKRSContext2D, word: string, maxWidth: number): string[] {
+    if (ctx.measureText(word).width <= maxWidth) return [word];
+    const Seg = (Intl as any).Segmenter;
+    const letters: string[] = Seg ? Array.from(new Seg(undefined, { granularity: 'grapheme' }).segment(word), (x: any) => x.segment) : Array.from(word);
+    const out: string[] = [];
+    let cur = '';
+    for (const l of letters) {
+      if (cur && ctx.measureText(cur + l).width > maxWidth) {
+        out.push(cur);
+        cur = l;
+      } else cur += l;
+    }
+    if (cur) out.push(cur);
+    return out;
   }
 
   /** One line of meme text: outline (with shadow) then fill, as the house style always drew it. */
@@ -368,12 +389,12 @@ export class CanvasRendererService implements OnModuleInit {
    * Largest font size (from `startSize` down to `minSize`) at which `text` wraps inside `box`
    * without any line wider than the box. Returns null when even `minSize` does not fit.
    */
-  fitText(ctx: SKRSContext2D, text: string, box: BoundingBox, el: ElementStyle, startSize: number, minSize = el.minSize, lineHeight = el.lineHeight): FitResult | null {
+  fitText(ctx: SKRSContext2D, text: string, box: BoundingBox, el: ElementStyle, startSize: number, minSize = el.minSize, lineHeight = el.lineHeight, breakLongWords = false): FitResult | null {
     const start = Math.max(minSize, Math.round(startSize));
     this.setSpacing(ctx, el);
     for (let size = start; size >= minSize; size -= 2) {
       ctx.font = this.fontFor(text, el, size);
-      const lines = this.wrapText(ctx, text, box.width, el.keepNumbersWithWords);
+      const lines = this.wrapText(ctx, text, box.width, el.keepNumbersWithWords, breakLongWords);
       if (lines.some(l => ctx.measureText(l).width > box.width)) continue;
       const lineH = Math.round(size * lineHeight);
       if (lines.length * lineH <= box.height) return { size, lines, lineH };
@@ -668,7 +689,9 @@ export class CanvasRendererService implements OnModuleInit {
     for (let i = 0; i < layout.subjectSlots.length; i++) {
       const slot = layout.subjectSlots[i];
       const asset = subjectImages[i];
-      const labelText = (asset && asset.label) || (content.itemLabels && content.itemLabels[i]);
+      const labelOf = (k: number) => ((subjectImages[k] && subjectImages[k].label) || (content.itemLabels && content.itemLabels[k]) || '').trim();
+      // a row caption shows the first caption given in its row
+      const labelText = slot.captionFrom ? slot.captionFrom.map(labelOf).find(Boolean) : (asset && asset.label) || (content.itemLabels && content.itemLabels[i]);
       if (!labelText || !slot.labelBox) continue;
       const el = E.labels;
       const base = this.startSize(specs, 'labels', el, isComparison ? (el.comparisonSize ?? el.size) : el.size);
@@ -680,11 +703,13 @@ export class CanvasRendererService implements OnModuleInit {
         box = { ...box, y: box.y - (newH - box.height), height: newH };
         fit = this.fitText(ctx, labelText, box, el, base);
       }
+      // a word longer than the picture is wide (a file name, a long tag): break it rather than lose the whole meme
+      if (!fit) fit = this.fitText(ctx, labelText, box, el, base, undefined, undefined, true);
       if (!fit) throw new TextFitError('label', `The label "${labelText.slice(0, 40)}" does not fit in its image section.`);
       textFit[`label${i + 1}`] = { size: fit.size, lines: fit.lines.length };
       const bounds = this.blockBounds(fit, box, el);
       labelTops[i] = bounds.top;
-      this.drawShade(ctx, slot.box, bounds, el.shadeAlpha, 'fade');
+      this.drawShade(ctx, slot.shadeBox || slot.box, bounds, el.shadeAlpha, 'fade');
       this.drawFitted(ctx, fit, box, el, (idx, line) => idx === 0 && (isComparison || /\d+/.test(line)));
     }
 
@@ -701,8 +726,30 @@ export class CanvasRendererService implements OnModuleInit {
       this.drawFitted(ctx, fit, headerBox, el, idx => this.patternLine(el, idx));
     }
 
+    // 4a. Statement in its own band between the pictures and the reaction (grows up over the pictures only if it must)
+    if (layout.statementBandBox && layout.statementOverlayBox && content.statement) {
+      const stmtText = content.statement.trim();
+      const el = E.statement;
+      const band = layout.statementBandBox;
+      const pad = layout.statementOverlayBox.y - band.y;
+      let box = { ...layout.statementOverlayBox };
+      const base = this.startSize(specs, 'statement', el);
+      let fit = this.fitText(ctx, stmtText, box, el, base);
+      const maxH = Math.round(band.height * 1.8);
+      while (!fit && box.height + 2 * pad < maxH) {
+        const newH = Math.min(maxH - 2 * pad, box.height + 50);
+        box = { ...box, y: box.y - (newH - box.height), height: newH };
+        fit = this.fitText(ctx, stmtText, box, el, base);
+      }
+      if (!fit) throw new TextFitError('statement', 'The statement text is too long for its band.');
+      textFit.statement = { size: fit.size, lines: fit.lines.length };
+      ctx.fillStyle = style.canvas.headerBackground;
+      ctx.fillRect(band.x, box.y - pad, band.width, band.y + band.height - (box.y - pad));
+      this.drawFitted(ctx, fit, box, el, (idx, line) => line.startsWith('-') || line.startsWith('~') || this.patternLine(el, idx));
+    }
+
     // 4. Statement / quote overlay (grows upward within the subject section if needed)
-    if (layout.statementOverlayBox && content.statement) {
+    if (layout.statementOverlayBox && content.statement && !layout.statementBandBox) {
       const stmtText = content.statement.trim();
       const el = E.statement;
       let box = { ...layout.statementOverlayBox };
@@ -768,8 +815,22 @@ export class CanvasRendererService implements OnModuleInit {
       });
     }
 
-    // 6. Reaction image (the user's own image, used as supplied)
-    if (layout.reactionBox && assets.reactionImage && assets.reactionImage.path) {
+    // 6. Reaction image (the user's own image, used as supplied); two reaction pictures share the panel side by side
+    if (layout.reactionBox && assets.reactionImage?.path && assets.reactionImage2?.path) {
+      const rb = layout.reactionBox;
+      const half = Math.floor(rb.width / 2);
+      const pics = [assets.reactionImage, assets.reactionImage2];
+      for (let k = 0; k < 2; k++) {
+        const img = await this.loadAssetImage(pics[k].path, `Reaction image ${k + 1}`, options.loadImage);
+        const box = { x: rb.x + (k ? half : 0), y: rb.y, width: k ? rb.width - half : half, height: rb.height };
+        this.drawIntelligentCoverImage(ctx, style.image.trimBorders ? trimImageBorders(img) : img, box, {
+          isReaction: true,
+          anchorX: 0.5,
+          anchorY: style.image.reactionAnchorY,
+          cornerRadius: radius
+        });
+      }
+    } else if (layout.reactionBox && assets.reactionImage && assets.reactionImage.path) {
       const reactionImg = await this.loadAssetImage(assets.reactionImage.path, 'Reaction image', options.loadImage);
       if (style.image.reactionFit === 'contain') this.drawContainImage(ctx, reactionImg, layout.reactionBox, radius);
       else {

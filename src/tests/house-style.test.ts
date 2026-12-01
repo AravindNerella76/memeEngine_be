@@ -247,6 +247,17 @@ describe('rendering in the house style', () => {
     assert.equal(changedEdge, 0, 'nothing else changes');
   });
 
+  it('a caption with one word longer than its picture is broken across lines instead of failing the meme', async () => {
+    const renderer2 = new CanvasRendererService();
+    const ctx = createCanvas(10, 10).getContext('2d');
+    ctx.font = '40px "Intrepid ExtraBold"';
+    const name = 'Screenshot_2026-11-24-03-16-25-64_1c3376b4f1f8a2b7';
+    const lines = renderer2.wrapText(ctx as any, name, 300, false, true);
+    assert.ok(lines.length > 1 && lines.every(l => ctx.measureText(l).width <= 300));
+    assert.equal(lines.join(''), name, 'no character lost or changed');
+    assert.deepEqual(renderer2.wrapText(ctx as any, 'ఏడుకొండలవాడా', 60, false, true).join(''), 'ఏడుకొండలవాడా', 'Telugu letters are kept whole');
+  });
+
   it('with trimming off the bars stay, as they always did', async () => {
     const s = defaultSettings();
     s.imageProcessing.trimBorders = false;

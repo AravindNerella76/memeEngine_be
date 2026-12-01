@@ -228,13 +228,13 @@ describe('WhatsApp layout flows', () => {
     await t.formats.saveFromAnalysis(analysis([2, 1], { header: false }), { source: 'whatsapp', name: 'Trio' });
     await t.text('manual');
     const menu = last(t.sent);
-    assert.ok(menu.includes('Your saved layouts') && menu.includes('6. *Trio*'), menu);
+    assert.ok(menu.includes('Your saved layouts') && menu.includes('11. *Trio*'), menu); // after the 5 types and 5 page layouts
 
-    await t.text('7');                                        // no such layout
+    await t.text('12');                                       // no such layout
     assert.equal(t.doc.state, 'MANUAL_TYPE');
-    assert.ok(last(t.sent).includes('1 to 6'));
+    assert.ok(last(t.sent).includes('1 to 11'));
 
-    await t.text('6');
+    await t.text('11');
     assert.equal(t.doc.manualSlotCount, 3);
     assert.equal(t.doc.state, 'MANUAL_SUBJECTS', 'layout without header/statement goes straight to the images');
     await t.text('done');
