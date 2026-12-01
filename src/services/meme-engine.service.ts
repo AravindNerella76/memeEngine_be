@@ -23,6 +23,7 @@ import { assertSlot, ImageSelectionService, StagedImage, StagedPublic } from './
 import { applyOps, describeOp, InterpretationContext, RegenerationService } from './regeneration.service';
 import { Meme, MemeDocument } from '../schemas/meme.schema';
 import { MemeImage, MemeImageDocument } from '../schemas/meme-image.schema';
+import { toNodeBuffer } from './stored-bytes';
 import {
   MemeContent,
   MemeAssets,
@@ -259,10 +260,11 @@ export class MemeEngineService implements OnModuleInit {
       try {
         const doc = await this.memeImageModel.findOne({ memeId, version: meme.currentVersion || 1 }).select('+subjects').lean().exec();
         const s = doc?.subjects?.find((item: any) => item.index === subjectIdx);
-        if (s?.data) {
+        const data = toNodeBuffer(s?.data);
+        if (s && data) {
           const destPath = asset?.path || path.join(UPLOADS_ROOT, `${memeId}_subject_${subjectIdx}.${s.mime?.includes('png') ? 'png' : 'jpg'}`);
           fs.mkdirSync(path.dirname(destPath), { recursive: true });
-          fs.writeFileSync(destPath, s.data);
+          fs.writeFileSync(destPath, data);
           real = destPath;
         }
       } catch {}
@@ -463,9 +465,9 @@ export class MemeEngineService implements OnModuleInit {
       const img = await this.memeImageModel.findOne({ memeId, version }).select(selectField).lean().exec();
       if (!img) return null;
       if (format === 'png') {
-        return (img as any).png || (img as any).jpeg || null;
+        return toNodeBuffer((img as any).png) || toNodeBuffer((img as any).jpeg);
       }
-      return (img as any).jpeg || null;
+      return toNodeBuffer((img as any).jpeg);
     } catch (err: any) {
       this.logger.warn(`Failed to get image buffer for ${memeId} v${version}: ${err?.message || err}`);
       return null;
