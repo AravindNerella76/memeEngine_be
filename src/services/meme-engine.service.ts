@@ -962,8 +962,15 @@ export class MemeEngineService implements OnModuleInit {
    * reaction panel as the next version. The same as a library swap: text, subject pictures and style stay, and only the
    * reaction panel is re-rendered (seconds, not a new pipeline run). `framing` is the owner's frame choice for a stacked
    * picture; without one the picture is framed automatically. The file stays the caller's: a refusal never deletes it.
+   * `label` says where the picture came from in the version history (default: "one you sent"), for example a picture the
+   * chat took from the reaction library.
    */
-  async applyReactionFile(memeId: string, file: { filePath: string; mimeType: string }, opts: { framing?: unknown; baseVersion?: number } = {}): Promise<MemeDocument> {
+  async applyReactionFile(
+    memeId: string,
+    file: { filePath: string; mimeType: string },
+    opts: { framing?: unknown; baseVersion?: number; label?: string } = {}
+  ): Promise<MemeDocument> {
+    const label = (opts.label || 'one you sent').slice(0, 120);
     return this.replaceReactionPicture(
       memeId,
       opts.baseVersion,
@@ -971,8 +978,8 @@ export class MemeEngineService implements OnModuleInit {
         filePath: file.filePath,
         filename: path.basename(file.filePath),
         mimeType: file.mimeType || 'image/jpeg',
-        originalName: 'your picture (sent in WhatsApp)',
-        change: 'Reaction picture replaced with one you sent',
+        originalName: opts.label ? `${label} (WhatsApp)` : 'your picture (sent in WhatsApp)',
+        change: `Reaction picture replaced with ${label}`,
         ownsFile: false
       }),
       opts.framing

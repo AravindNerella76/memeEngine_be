@@ -22,6 +22,7 @@ function harness() {
   const punchlineChanges: { id: string; text: string }[] = [];
   let doc: any = null;
   let failNextLookup = false;
+  let failNextClaim = false;
   const make = (phoneNumber: string) => ({
     phoneNumber, state: 'IDLE', mode: 'viral', manualSubjects: [] as any[], punchline: null as any, reactionImagePath: null as any, referenceImagePath: null as any,
     viralOverrides: [] as any[], viralSlots: [] as any[], viralMissing: [] as any[], async save() { return this; }
@@ -29,7 +30,16 @@ function harness() {
   const model: any = {
     findOne: async () => { if (failNextLookup) { failNextLookup = false; throw new Error('database unavailable'); } return doc; },
     create: async (d: any) => ((doc = Object.assign(make(d.phoneNumber), d)), doc),
-    findOneAndUpdate: async (_q: any, upd: any) => { doc.manualSubjects.push(upd.$push.manualSubjects); return doc; }
+    findOneAndUpdate: async (_q: any, upd: any) => { doc.manualSubjects.push(upd.$push.manualSubjects); return doc; },
+    // "record this message id unless it is already there" (the way MongoDB does it with $ne + $push/$slice)
+    updateOne: async (q: any, upd: any) => {
+      if (failNextClaim) { failNextClaim = false; throw new Error('database unavailable'); }
+      const id = q.recentMessageIds?.$ne;
+      if (!doc || (doc.recentMessageIds || []).includes(id)) return { modifiedCount: 0 };
+      const push = upd.$push.recentMessageIds;
+      doc.recentMessageIds = [...(doc.recentMessageIds || []), ...push.$each].slice(push.$slice);
+      return { modifiedCount: 1 };
+    }
   };
 
   // a pipeline that stays "busy" until the test lets it finish, reporting progress the way the real one does
@@ -97,7 +107,8 @@ function harness() {
     svc, sent, buttonMessages, typing, published, punchlineChanges, reactionSwaps, analyses, adaptInputs, delays, hook, text, tap, ready, reviewing, said,
     get doc() { return doc; }, set doc(d) { doc = d; },
     get held() { return held as Held; }, get adaptCalls() { return adaptCalls; },
-    failNextLookup: () => (failNextLookup = true)
+    failNextLookup: () => (failNextLookup = true),
+    failNextClaim: () => (failNextClaim = true)
   };
 }
 
@@ -498,6 +509,235 @@ describe('WhatsApp flow', () => {
       assert.equal(h.doc.punchline, null, '"3" did not become the punchline');
       assert.equal(h.adaptCalls, 0);
       assert.ok(h.sent.some(m => m.includes('earlier step') && m.includes('Waiting for your punchline')));
+    });
+  });
+
+  describe('a message delivered twice is handled once, even across a restart', () => {
+    it('a re-delivery after the in-memory list is gone (a restart) is not answered again', async () => {
+      const h = harness();
+      h.ready();
+      h.doc._id = 'session1'; // a stored session (the record of handled messages lives on it)
+      const body = h.hook({ type: 'text', text: { body: 'status' } });
+      await h.svc.processIncomingWebhook(body);
+      const replies = h.sent.length;
+      assert.ok(replies > 0);
+      h.svc.seenMessageIds.clear(); // the server restarted
+      await h.svc.processIncomingWebhook(body);
+      assert.equal(h.sent.length, replies, 'the second delivery is not answered again');
+      assert.equal(h.doc.recentMessageIds.length, 1);
+    });
+
+    it('if the record cannot be written, the message is still handled (never dropped)', async () => {
+      const h = harness();
+      h.ready();
+      h.doc._id = 'session1';
+      h.failNextClaim();
+      await h.text('status');
+      assert.ok(h.sent.some(m => m.includes('📊')));
+    });
+  });
+
+  describe('a draft left for a day is not mistaken for today\'s', () => {
+    const DAY = 24 * 3600 * 1000;
+
+    it('clears it, says so, and the new screenshot starts a fresh meme (not the old meme\'s reaction)', async () => {
+      const h = harness();
+      h.ready(); // waiting for the punchline, with an old reference and reaction
+      h.doc.updatedAt = new Date(Date.now() - 2 * DAY);
+      await h.svc.processIncomingWebhook(h.hook({ type: 'image', image: { id: '30' } }));
+      assert.ok(h.sent.some(m => m.includes('unfinished 2 days ago')), h.sent.join(' | '));
+      assert.equal(h.doc.state, 'AWAITING_REACTION');
+      assert.equal(h.doc.referenceImagePath, '/x/uploads/whatsapp/wa_30.jpg', 'the picture is the new reference');
+      assert.equal(h.doc.reactionImagePath, null);
+    });
+
+    it('keeps a draft changed within the day', async () => {
+      const h = harness();
+      h.ready();
+      h.doc.updatedAt = new Date(Date.now() - 2 * 3600 * 1000);
+      await h.svc.processIncomingWebhook(h.hook({ type: 'image', image: { id: '31' } }));
+      assert.ok(!h.sent.some(m => m.includes('unfinished')));
+      assert.equal(h.doc.referenceImagePath, '/x/ref.jpg');
+    });
+
+    it('Status says how old it is and clears nothing; Publish under the old meme still publishes', async () => {
+      const h = harness();
+      h.reviewing({ updatedAt: new Date(Date.now() - 3 * DAY) });
+      await h.text('status');
+      assert.equal(h.doc.state, 'AWAITING_APPROVAL');
+      assert.ok(h.sent.some(m => m.includes('3 days ago')), h.sent.join(' | '));
+      await h.tap('pub:m1');
+      assert.equal(h.published.length, 1);
+    });
+
+    it('Retry on an old failure still retries', async () => {
+      const h = harness();
+      h.doc = Object.assign({ phoneNumber: PHONE, state: 'AWAITING_RETRY', mode: 'viral', referenceImagePath: '/x/ref.jpg', reactionImagePath: '/x/rx.jpg', punchline: 'Line', manualSubjects: [], viralOverrides: [], viralSlots: [], viralMissing: [], updatedAt: new Date(Date.now() - 2 * DAY), async save() { return this; } });
+      const again = h.tap('cmd:AWAITING_RETRY:retry');
+      await wait();
+      assert.equal(h.adaptCalls, 1);
+      assert.ok(!h.sent.some(m => m.includes('unfinished')));
+      h.held.release();
+      await again;
+      assert.equal(h.doc.state, 'AWAITING_APPROVAL');
+    });
+
+    it('anything else under an old finished meme starts fresh, and says the meme is still in My Memes', async () => {
+      const h = harness();
+      h.reviewing({ updatedAt: new Date(Date.now() - 2 * DAY) });
+      await h.svc.processIncomingWebhook(h.hook({ type: 'image', image: { id: '32' } }));
+      assert.ok(h.sent.some(m => m.includes('unfinished') && m.includes('My Memes')), h.sent.join(' | '));
+      assert.equal(h.reactionSwaps.length, 0, 'the old meme was not changed');
+      assert.equal(h.doc.referenceImagePath, '/x/uploads/whatsapp/wa_32.jpg');
+    });
+  });
+
+  describe('a layout being learned when the server restarted', () => {
+    it('is noticed on the next message instead of "still analysing" forever', async () => {
+      const h = harness();
+      h.doc = Object.assign({ phoneNumber: PHONE, state: 'LAYOUT_ANALYZING', mode: 'viral', manualSubjects: [], async save() { return this; } });
+      await h.text('hello?');
+      assert.equal(h.doc.state, 'LAYOUT_EXAMPLE');
+      assert.ok(h.sent.some(m => m.includes('lost track of the layout')));
+      assert.ok(!h.sent.some(m => m.includes('Still analysing')));
+    });
+  });
+
+  describe('scheduling a finished meme from the chat', () => {
+    const MEME = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'; // the planner takes real meme ids
+    const last = (h: any) => h.buttonMessages[h.buttonMessages.length - 1];
+    const istHour = (d: Date) => Number(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', hour: 'numeric', hourCycle: 'h23' }).format(d));
+
+    /** A fake planner (and the best-times suggestions) on the harness's service. */
+    function withPlanner(h: any, opts: { refuse?: string; slots?: string[] } = {}) {
+      const created: any[] = [];
+      const cancelled: string[] = [];
+      const planned: any[] = [];
+      h.svc.scheduler = {
+        create: async (v: any) => {
+          if (opts.refuse) throw new Error(opts.refuse);
+          created.push(v);
+          const post = { postId: `p${created.length}`, memeId: v.memeId, scheduledFor: v.scheduledFor.toISOString(), status: 'scheduled', caption: v.caption, meme: { punchline: 'Old line', headline: 'HEAD' } };
+          planned.push(post);
+          return { post, warnings: [] };
+        },
+        list: async () => ({ items: planned.filter(p => p.status !== 'cancelled'), counts: {}, warnings: [] }),
+        cancel: async (id: string) => {
+          cancelled.push(id);
+          const p = planned.find(x => x.postId === id);
+          if (p) p.status = 'cancelled';
+          return { cancelled: true };
+        }
+      };
+      h.svc.insights = { bestTimes: async () => ({ basis: 'your posts', slots: (opts.slots || []).map(at => ({ at, hour: 19, posts: 3, avgInteractions: 10 })) }) };
+      return { created, cancelled, planned };
+    }
+
+    it('"Schedule" offers the best times as taps; a tap asks to confirm; only the confirmation plans it, and the chat is free', async () => {
+      const h = harness();
+      h.reviewing({ lastGeneratedMemeId: MEME });
+      const slot = new Date(Math.ceil((Date.now() + 3 * 3_600_000) / 3_600_000) * 3_600_000).toISOString();
+      const p = withPlanner(h, { slots: [slot] });
+      await h.text('schedule');
+      assert.equal(h.doc.state, 'SCHEDULE_TIME');
+      assert.match(last(h).body, /When should it go out[\s\S]*times your posts did best/);
+      assert.deepEqual(last(h).buttons, [`cmd:SCHEDULE_TIME:${slot}`]);
+
+      await h.tap(last(h).buttons[0]);
+      assert.equal(h.doc.state, 'SCHEDULE_CONFIRM');
+      assert.match(last(h).body, /Post this meme to Instagram \*.* IST\*/);
+      assert.deepEqual(last(h).buttons, [`cmd:SCHEDULE_CONFIRM:confirm ${slot}`, 'cmd:SCHEDULE_CONFIRM:change', 'cmd:SCHEDULE_CONFIRM:cancel']);
+      assert.equal(p.created.length, 0, 'nothing is planned before the confirmation');
+
+      await h.tap(last(h).buttons[0]);
+      assert.equal(p.created.length, 1);
+      assert.equal(p.created[0].memeId, MEME);
+      assert.equal(p.created[0].scheduledFor.toISOString(), slot);
+      assert.equal(p.created[0].caption, 'The caption', 'the caption shown under the meme');
+      assert.equal(p.created[0].kind, 'image');
+      assert.equal(h.published.length, 0, 'nothing is posted now');
+      assert.equal(h.doc.state, 'IDLE', 'the chat is free for the next meme');
+      assert.ok(h.sent.some(m => m.includes('Scheduled for')), h.sent.join(' | '));
+    });
+
+    it('a typed time goes straight to the confirmation, in words with the zone; "yes" confirms it', async () => {
+      const h = harness();
+      h.reviewing({ lastGeneratedMemeId: MEME });
+      const p = withPlanner(h);
+      await h.text('Schedule tomorrow 9am');
+      assert.equal(h.doc.state, 'SCHEDULE_CONFIRM');
+      assert.match(last(h).body, /tomorrow at 9:00 AM IST/);
+      await h.text('yes');
+      assert.equal(p.created.length, 1);
+      assert.equal(istHour(p.created[0].scheduledFor), 9);
+      assert.ok(p.created[0].scheduledFor.getTime() > Date.now());
+    });
+
+    it('a time that could be morning or night is asked about; Cancel goes back to the meme, keeping it', async () => {
+      const h = harness();
+      h.reviewing({ lastGeneratedMemeId: MEME });
+      const p = withPlanner(h);
+      await h.text('schedule 9:30');
+      assert.equal(h.doc.state, 'SCHEDULE_TIME');
+      assert.ok(h.sent.some(m => /9:30 \*AM\* or 9:30 \*PM\*/.test(m)), h.sent.join(' | '));
+      await h.text('cancel');
+      assert.equal(h.doc.state, 'AWAITING_APPROVAL');
+      assert.equal(h.doc.lastGeneratedMemeId, MEME, '"cancel" here does not throw the meme away');
+      assert.deepEqual(last(h).buttons, [`pub:${MEME}`, `pl:${MEME}`, `no:${MEME}`]);
+      assert.equal(p.created.length, 0);
+    });
+
+    it('a tap on an older confirmation never schedules a different time than it showed', async () => {
+      const h = harness();
+      h.reviewing({ lastGeneratedMemeId: MEME });
+      const p = withPlanner(h);
+      await h.text('schedule tomorrow 9am');
+      const old = last(h).buttons[0];
+      await h.text('other time');
+      assert.equal(h.doc.state, 'SCHEDULE_TIME');
+      await h.text('tomorrow 10am');
+      assert.equal(h.doc.state, 'SCHEDULE_CONFIRM');
+      await h.tap(old); // the 9 AM button
+      assert.equal(p.created.length, 0);
+      assert.ok(h.sent.some(m => m.includes('earlier time')));
+      assert.equal(h.doc.state, 'SCHEDULE_TIME', 'asked again');
+    });
+
+    it('a refusal from the planner (already planned, picture rules) is told, and the meme stays', async () => {
+      const h = harness();
+      h.reviewing({ lastGeneratedMemeId: MEME });
+      withPlanner(h, { refuse: 'This version is already planned for 2026-12-02T13:30:00.000Z.' });
+      await h.text('schedule tomorrow 7pm');
+      await h.text('yes');
+      assert.ok(h.sent.some(m => m.includes('could not schedule') && m.includes('already planned')), h.sent.join(' | '));
+      assert.equal(h.doc.state, 'AWAITING_APPROVAL');
+      assert.equal(h.doc.lastGeneratedMemeId, MEME);
+    });
+
+    it('Publish under the meme still posts it now while a time is being chosen', async () => {
+      const h = harness();
+      h.reviewing({ lastGeneratedMemeId: MEME });
+      const p = withPlanner(h);
+      await h.text('schedule');
+      await h.tap(`pub:${MEME}`);
+      assert.equal(h.published.length, 1);
+      assert.equal(p.created.length, 0);
+    });
+
+    it('"Scheduled" lists the planned posts (with a failure\'s reason); "Cancel 2" cancels the second', async () => {
+      const h = harness();
+      const p = withPlanner(h);
+      const soon = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+      p.planned.push(
+        { postId: 'pA', scheduledFor: soon(5), status: 'scheduled', meme: { punchline: 'First line' } },
+        { postId: 'pB', scheduledFor: soon(30), status: 'failed', lastError: 'The Instagram connection has expired', meme: { punchline: 'Second line' } }
+      );
+      await h.text('scheduled');
+      const list = h.sent[h.sent.length - 1];
+      assert.match(list, /Planned posts[\s\S]*1\. \*.*IST\* — “First line”[\s\S]*2\. \*.*\* — “Second line”[\s\S]*Not posted: The Instagram connection has expired/);
+      await h.text('cancel 2');
+      assert.deepEqual(p.cancelled, ['pB']);
+      assert.ok(h.sent.some(m => m.includes('Cancelled planned post 2')));
     });
   });
 
