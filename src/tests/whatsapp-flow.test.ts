@@ -153,6 +153,49 @@ describe('WhatsApp flow', () => {
     });
   });
 
+  describe('a meme without a punchline', () => {
+    it('the punchline question offers "No punchline"; tapping it makes the meme with the reaction picture alone', async () => {
+      const h = harness();
+      h.doc = Object.assign({ phoneNumber: PHONE, state: 'AWAITING_REACTION', mode: 'viral', referenceImagePath: '/x/ref.jpg', punchline: null, async save() { return this; } });
+      await h.svc.processIncomingWebhook(h.hook({ type: 'image', image: { id: '5' } }));
+      assert.equal(h.doc.state, 'AWAITING_PUNCHLINE');
+      const asked = h.buttonMessages.find(b => b.body.includes('Punchline'));
+      assert.ok(asked, 'the question comes with a button');
+      assert.ok(asked!.buttons.includes('cmd:AWAITING_PUNCHLINE:no punchline'), asked!.buttons.join(', '));
+
+      const making = h.tap('cmd:AWAITING_PUNCHLINE:no punchline');
+      await wait();
+      assert.equal(h.doc.state, 'GENERATING');
+      h.held.release();
+      await making;
+      assert.equal(h.adaptInputs[h.adaptInputs.length - 1].punchline, '', 'made with no words, nothing invented');
+      assert.equal(h.doc.state, 'AWAITING_APPROVAL');
+      assert.ok(h.said().some(m => m.includes('No punchline')), 'the review says there is none');
+    });
+
+    it('typing "skip" works the same; a new meme never inherits the last one\'s "none"', async () => {
+      const h = harness();
+      h.ready();
+      const making = h.text('skip');
+      await wait();
+      h.held.release();
+      await making;
+      assert.equal(h.adaptInputs[h.adaptInputs.length - 1].punchline, '');
+      // the next reference starts fresh: the punchline is asked again
+      h.doc = Object.assign(h.doc, { state: 'IDLE' });
+      await h.svc.processIncomingWebhook(h.hook({ type: 'image', image: { id: '6' } }));
+      assert.equal(h.doc.punchline, null);
+    });
+
+    it('"No punchline" after "Change punchline" removes it from the finished meme', async () => {
+      const h = harness();
+      h.reviewing({ state: 'AWAITING_NEW_PUNCHLINE' });
+      await h.text('No punchline');
+      assert.deepEqual(h.punchlineChanges, [{ id: 'm1', text: '' }]);
+      assert.ok(h.sent.some(m => m.includes('Removing the punchline')));
+    });
+  });
+
   describe('while a meme is being made', () => {
     it('answers status and other messages at once, tells progress in order, then delivers the meme', async () => {
       const h = harness();
@@ -372,12 +415,13 @@ describe('WhatsApp flow', () => {
       h.reviewing();
       await h.tap('pl:m1');
       assert.equal(h.doc.state, 'AWAITING_NEW_PUNCHLINE');
+      assert.deepEqual(h.buttonMessages.map(b => b.buttons), [['cmd:AWAITING_NEW_PUNCHLINE:no punchline']], 'the question offers No punchline');
       await h.text('  సూపర్ సార్ మీరు  ');
       // only surrounding spaces are removed (as everywhere else); the words themselves are exactly as typed
       assert.deepEqual(h.punchlineChanges, [{ id: 'm1', text: 'సూపర్ సార్ మీరు' }]);
       assert.equal(h.doc.state, 'AWAITING_APPROVAL');
       assert.equal(h.doc.punchline, 'సూపర్ సార్ మీరు');
-      assert.equal(h.buttonMessages.length, 1);
+      assert.equal(h.buttonMessages.length, 2, 'the question, then the meme with its buttons');
       assert.match(h.doc.lastGeneratedCaption, /సూపర్ సార్ మీరు/);
     });
 

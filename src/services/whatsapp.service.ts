@@ -109,6 +109,12 @@ const STATE_WORDS: Record<string, string> = {
 /** The honest version of the wait: a viral meme takes minutes, and the person is told as it goes. */
 const GENERATING_VIRAL_TEXT = '⏳ *Making your meme.* This usually takes 2–4 minutes: I read the reference, find and check the pictures, then set your punchline. I will message you as I go.';
 
+/** "No punchline" (the button, or typed): the meme is made with the reaction picture alone, no words on it. */
+const NO_PUNCHLINE = /^(?:no punchline|without (?:a )?punchline|no text|skip|none|-)$/i;
+/** The punchline from what was typed: '' (none, on purpose) for "No punchline", otherwise the text as typed. */
+export const punchlineFrom = (text: string): string => (NO_PUNCHLINE.test(text.trim()) ? '' : text);
+const NO_PUNCHLINE_CHOICE = { word: 'no punchline', title: 'No punchline' };
+
 /** Say "still working" when this much quiet has passed during a run. */
 const QUIET_MS = 75_000;
 const TYPING_REFRESH_MS = 20_000;
@@ -811,7 +817,7 @@ export class WhatsAppService {
         `1️⃣ Send the *Reference Meme* screenshot\n` +
         `2️⃣ Send the *Reaction Image* — or send *Library* to pick one of your saved reactions (folders like Shocking, Sad, Praise)\n` +
         `3️⃣ If the reaction picture has stacked frames I will ask which frame to use\n` +
-        `4️⃣ Send the *Punchline Text*\n\n` +
+        `4️⃣ Send the *Punchline Text*, or tap *No punchline* to use the reaction picture alone\n\n` +
         `Or send *Manual* to build a meme from your own images and text.\n\n` +
         `📎 *Best quality:* send pictures as a *Document* (📎 → Document): JPG, PNG, WebP, HEIC or PDF. ` +
         `You can also paste a direct image link.\n\n` +
@@ -905,7 +911,7 @@ export class WhatsAppService {
         await this.runAgain(session, from);
         return;
       }
-      session.punchline = text;
+      session.punchline = punchlineFrom(text);
       await this.runAgain(session, from);
       return;
     }
@@ -1015,7 +1021,7 @@ export class WhatsAppService {
 
     // When waiting for punchline text
     if (session.state === 'AWAITING_PUNCHLINE') {
-      session.punchline = text;
+      session.punchline = punchlineFrom(text);
       session.state = 'GENERATING';
       await session.save();
 
@@ -1070,8 +1076,8 @@ export class WhatsAppService {
   private async recoverLostRun(session: WhatsAppSessionDocument, from: string): Promise<boolean> {
     const manual = session.mode === 'manual';
     const complete = manual
-      ? Boolean(session.manualSubjects?.length && session.reactionImagePath && session.punchline)
-      : Boolean(session.referenceImagePath && session.reactionImagePath && session.punchline);
+      ? Boolean(session.manualSubjects?.length && session.reactionImagePath && session.punchline != null)
+      : Boolean(session.referenceImagePath && session.reactionImagePath && session.punchline != null);
     this.logger.warn(`WhatsApp session ${from} was GENERATING with no run in memory (restart?): ${complete ? 'offering a retry' : 'clearing it'}`);
     if (complete) {
       session.state = 'AWAITING_RETRY';
@@ -1173,14 +1179,14 @@ export class WhatsAppService {
       return;
     }
     if (session.mode === 'manual') {
-      if (!session.manualSubjects?.length || !session.reactionImagePath || !session.punchline) {
+      if (!session.manualSubjects?.length || !session.reactionImagePath || session.punchline == null) {
         await this.sendTextMessage(from, 'Some of your pictures are missing, so I cannot retry. Send *Manual* to start again.');
         return;
       }
       await this.generateManualMeme(session, from);
       return;
     }
-    if (!session.referenceImagePath || !session.reactionImagePath || !session.punchline) {
+    if (!session.referenceImagePath || !session.reactionImagePath || session.punchline == null) {
       await this.sendTextMessage(from, 'Some of your inputs are missing, so I cannot retry. Send a *reference meme screenshot* to start again.');
       return;
     }
@@ -1284,8 +1290,8 @@ export class WhatsAppService {
         session.referenceImagePath = downloaded.filePath;
         session.referenceMimeType = downloaded.mimeType;
 
-        // A caption on the reference is the punchline
-        if (caption) session.punchline = caption;
+        // A caption on the reference is the punchline (a new meme never inherits the last one's)
+        session.punchline = caption || null;
         session.state = 'AWAITING_REACTION';
         await session.save();
         const hint = await this.libraryHint();
@@ -1441,7 +1447,7 @@ export class WhatsAppService {
     const stopWatching = this.watchRun(to, run);
     const voice = this.runVoice(to, run);
     try {
-      if (!session.referenceImagePath || !session.reactionImagePath || !session.punchline) {
+      if (!session.referenceImagePath || !session.reactionImagePath || session.punchline == null) {
         throw new Error('Missing reference image, reaction image, or punchline');
       }
       this.logger.log(`Starting viral adaptation for WhatsApp user ${to}...`);
@@ -1707,7 +1713,7 @@ export class WhatsAppService {
     const previewCaption =
       `🎭 *Meme Ready for Review!*\n\n` +
       (headline ? `📌 *Headline*: ${headline}\n` : '') +
-      `💬 *Punchline*: ${punchline}\n\n` +
+      `💬 *Punchline*: ${punchline || '(none)'}\n\n` +
       `Reply:\n` +
       fitHint +
       `👉 *Approve* — Publish to Instagram (@kanyaraasi_memes)\n` +
@@ -1719,7 +1725,7 @@ export class WhatsAppService {
     const buttonBody =
       `🎭 *Your meme is ready*\n\n` +
       (headline ? `📌 ${clip(headline, 120)}\n` : '') +
-      `💬 ${clip(punchline, 260)}\n\n` +
+      (punchline ? `💬 ${clip(punchline, 260)}\n\n` : `💬 No punchline\n\n`) +
       `📝 Caption ready for Instagram. Send *Caption: your text* to change it.\n` +
       (session.mode === 'manual' ? `Send *${session.manualSubjectFit === 'contain' ? 'Fill' : 'Fit'}* to change the cropping. ` : '') +
       `Send a photo to replace an image.` +
@@ -1822,7 +1828,7 @@ export class WhatsAppService {
     } else if (action === 'pl') {
       session.state = 'AWAITING_NEW_PUNCHLINE';
       await session.save();
-      await this.sendTextMessage(from, '✏️ Send the *new punchline*, exactly as you want it on the meme. (It is used as typed. *Cancel* keeps the old one.)');
+      await this.ask(session, from, '✏️ Send the *new punchline*, exactly as you want it on the meme. (It is used as typed. *No punchline* removes it, *Cancel* keeps the old one.)', [NO_PUNCHLINE_CHOICE]);
     } else if (action === 'no') {
       this.cancelRun(from);
       await this.resetSession(session);
@@ -1837,12 +1843,13 @@ export class WhatsAppService {
       await this.sendTextMessage(from, 'I no longer have that meme. Send a *reference meme screenshot* to start again.');
       return;
     }
-    await this.sendTextMessage(from, '✏️ Changing the punchline…');
+    const words = punchlineFrom(text);
+    await this.sendTextMessage(from, words ? '✏️ Changing the punchline…' : '✏️ Removing the punchline…');
     try {
-      const updated: any = await this.memeEngine.changePunchline(session.lastGeneratedMemeId, text);
-      const words = String(updated?.content?.punchline ?? text.trim());
-      session.punchline = words;
-      await this.deliverMeme(session, from, updated, words);
+      const updated: any = await this.memeEngine.changePunchline(session.lastGeneratedMemeId, words);
+      const now = String(updated?.content?.punchline ?? words.trim());
+      session.punchline = now;
+      await this.deliverMeme(session, from, updated, now);
     } catch (err: any) {
       session.state = 'AWAITING_APPROVAL';
       await session.save();
@@ -2268,7 +2275,7 @@ export class WhatsAppService {
         await this.sendTextMessage(from, `${this.reactionAsk(session)} (To change the subject pictures: *order 2 1 3 4*, *labels A | B | C*, or *show*.)` + (await this.libraryHint()));
         return;
       case 'MANUAL_PUNCHLINE':
-        session.punchline = text;
+        session.punchline = punchlineFrom(text);
         await this.generateManualMeme(session, from);
         return;
     }
@@ -2368,7 +2375,7 @@ export class WhatsAppService {
     await this.sendTextMessage(to, '⏳ *Making your meme…* this takes a few seconds.');
     try {
       const subjects = session.manualSubjects || [];
-      if (!subjects.length || !session.reactionImagePath || !session.punchline) {
+      if (!subjects.length || !session.reactionImagePath || session.punchline == null) {
         throw new Error('Missing subject images, reaction image or punchline');
       }
       // Same validation/limits as the web form's upload-and-generate endpoint.
@@ -2777,17 +2784,17 @@ export class WhatsAppService {
     }
 
     if (kind === 'manual') {
-      if (session.punchline) {
+      if (session.punchline != null) {
         await this.generateManualMeme(session, from);
         return;
       }
       session.state = 'MANUAL_PUNCHLINE';
       await session.save();
-      await this.sendTextMessage(from, `🎭 Reaction image received! Now send the *punchline* text.`);
+      await this.ask(session, from, `🎭 Reaction image received! Now send the *punchline* text, or tap *No punchline* to use the picture alone.`, [NO_PUNCHLINE_CHOICE]);
       return;
     }
 
-    if (session.punchline) {
+    if (session.punchline != null) {
       session.state = 'GENERATING';
       await session.save();
       await this.sendTextMessage(from, GENERATING_VIRAL_TEXT);
@@ -2796,11 +2803,13 @@ export class WhatsAppService {
     }
     session.state = 'AWAITING_PUNCHLINE';
     await session.save();
-    await this.sendTextMessage(
+    await this.ask(
+      session,
       from,
       opts.updated
-        ? `🎭 *Reaction image updated!*\n\nNow send the *Reacting Text / Punchline* to start generating.`
-        : `🎭 *Reaction image received!*\n\nNow send the *Reacting Text / Punchline* (in Telugu or English) to place on the reaction image.`
+        ? `🎭 *Reaction image updated!*\n\nNow send the *Reacting Text / Punchline* to start generating, or tap *No punchline* to use the picture alone.`
+        : `🎭 *Reaction image received!*\n\nNow send the *Reacting Text / Punchline* (in Telugu or English) to place on the reaction image, or tap *No punchline* to use the picture alone.`,
+      [NO_PUNCHLINE_CHOICE]
     );
   }
 

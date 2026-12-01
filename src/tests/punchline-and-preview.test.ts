@@ -91,12 +91,21 @@ describe('engine: change the punchline / preview a manual meme', () => {
     assert.equal(saves, 1);
   });
 
-  it('refuses an empty, an over-long or an unchanged punchline, and an unknown meme', async () => {
-    await assert.rejects(() => engine.changePunchline('punch-test', '   '), BadRequestException);
+  it('refuses an over-long or an unchanged punchline, and an unknown meme', async () => {
     await assert.rejects(() => engine.changePunchline('punch-test', 'x'.repeat(1001)), BadRequestException);
     await assert.rejects(() => engine.changePunchline('punch-test', 5 as any), BadRequestException);
     await assert.rejects(() => engine.changePunchline('punch-test', 'సూపర్ సార్ మీరు'), UnprocessableEntityException);
     await assert.rejects(() => engine.changePunchline('nope', 'anything'), /not found/);
+  });
+
+  it('removes the punchline (it is optional): a real render of the reaction picture with no words', async () => {
+    const updated: any = await engine.changePunchline('punch-test', '   ');
+    assert.equal(updated.content.punchline, '');
+    assert.equal(updated.currentVersion, 3);
+    assert.ok(fs.existsSync(updated.outputPaths.jpeg) && /_v3\.jpeg$/.test(updated.outputPaths.jpeg), 'a new picture was written');
+    await assert.rejects(() => engine.changePunchline('punch-test', ''), UnprocessableEntityException, 'already has none');
+    // and back to words for the next test
+    await engine.changePunchline('punch-test', 'సూపర్ సార్ మీరు');
   });
 
   it('two changes at once: one wins, the other is told to wait', async () => {

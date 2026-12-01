@@ -708,9 +708,6 @@ export class MemeController {
     if (!files?.reactionImage || files.reactionImage.length === 0) {
       throw new BadRequestException('Input 2 missing: Meme Reacting Image is required.');
     }
-    if (typeof b.punchline !== 'string' || !b.punchline.trim()) {
-      throw new BadRequestException('Input 3 missing: Reacting Image Text (punchline) is required.');
-    }
     const fields = validateViralFields({
       punchline: b.punchline,
       reactionContext: b.reactionContext,

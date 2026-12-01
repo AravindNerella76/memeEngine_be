@@ -113,7 +113,8 @@ function defined<T extends object>(o: T): T {
 
 // -----------------------------------------------------------------------------------------------
 
-export function validateContent(raw: unknown, e: Errors, requirePunchline = true): MemeContent {
+/** The punchline is optional: without one the reaction picture is shown with no words on it. */
+export function validateContent(raw: unknown, e: Errors, requirePunchline = false): MemeContent {
   const o: Obj = isObj(raw) ? raw : {};
   if (raw !== undefined && !isObj(raw)) e.add('content must be an object');
 
@@ -131,7 +132,7 @@ export function validateContent(raw: unknown, e: Errors, requirePunchline = true
     supportingText: str(o, 'supportingText', 1500, e, { label: 'content.supportingText' }),
     bulletPoints: strArray(o, 'bulletPoints', 12, 300, e),
     reactionContext: str(o, 'reactionContext', 300, e, { label: 'content.reactionContext' }),
-    punchline: punchline as string,
+    punchline: punchline ?? '',
     itemLabels: strArray(o, 'itemLabels', MAX_ASSETS, 300, e)
   }) as MemeContent;
 }
@@ -300,7 +301,10 @@ export interface ValidatedViralFields {
   selectedProviders?: string[];
 }
 
-/** The three-input viral workflow (plus the optional context tag, font, and enabled search providers). The punchline is only trimmed, never altered. */
+/**
+ * The viral workflow's fields (the optional punchline, context tag, font, and enabled search providers). The punchline is
+ * only trimmed, never altered; an empty one means the reaction picture carries no words.
+ */
 export function validateViralFields(input: {
   punchline?: unknown;
   reactionContext?: unknown;
@@ -309,10 +313,9 @@ export function validateViralFields(input: {
 }): ValidatedViralFields {
   const e = new Errors();
   const o: Obj = { punchline: input.punchline, reactionContext: input.reactionContext, fontFamily: input.fontFamily };
-  const punchline = str(o, 'punchline', 1000, e, { required: true, label: 'punchline' });
+  const punchline = str(o, 'punchline', 1000, e, { label: 'punchline' });
   const reactionContext = str(o, 'reactionContext', 300, e, { label: 'reactionContext' });
   const fontFamily = font(o, 'fontFamily', e);
-  if (punchline !== undefined && !punchline.trim()) e.add('punchline is required');
 
   let selectedProviders: string[] | undefined;
   if (input.selectedProviders !== undefined && input.selectedProviders !== null) {
@@ -335,7 +338,7 @@ export function validateViralFields(input: {
 
   e.throwIfAny();
   return {
-    punchline: (punchline as string).trim(),
+    punchline: (punchline ?? '').trim(),
     reactionContext: reactionContext?.trim() || undefined,
     fontFamily,
     selectedProviders

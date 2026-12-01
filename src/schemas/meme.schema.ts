@@ -32,7 +32,8 @@ export class MemeContentSchema {
   @Prop()
   reactionContext?: string;
 
-  @Prop({ required: true })
+  // optional: without one the reaction picture carries no words
+  @Prop({ type: String, default: '' })
   punchline: string;
 
   @Prop([String])

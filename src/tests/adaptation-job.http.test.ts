@@ -176,15 +176,27 @@ describe('background adaptation over HTTP', () => {
     const before = fake.inputs.length;
     for (const [bad, text] of [
       [form({ reference: false }), /Input 1 missing/],
-      [form({ reaction: false }), /Input 2 missing/],
-      [form({ punchline: null }), /Input 3 missing/],
-      [form({ punchline: '   ' }), /Input 3 missing/]
+      [form({ reaction: false }), /Input 2 missing/]
     ] as [FormData, RegExp][]) {
       const res = await post(bad);
       assert.equal(res.status, 400);
       assert.match(((await res.json()) as any).message, text);
     }
     assert.equal(fake.inputs.length, before);
+  });
+
+  it('makes a meme without a punchline (the reaction picture alone)', async () => {
+    for (const f of [form({ punchline: null }), form({ punchline: '   ' })]) {
+      const before = fake.inputs.length;
+      const res = await post(f);
+      assert.equal(res.status, 202);
+      await settle();
+      track();
+      assert.equal(fake.inputs.length, before + 1, 'the meme is being made');
+      assert.equal(fake.inputs[fake.inputs.length - 1].punchline, '', 'no punchline is passed as empty, never invented');
+      fake.gate!.release();
+      await settle();
+    }
   });
 
   it('refuses a file that is not really an image, whatever it is called', async () => {
@@ -232,9 +244,9 @@ describe('background adaptation over HTTP', () => {
 
     it('a bad request is refused with the same messages as Generate, and its uploads are removed too', async () => {
       const calls0 = preview.calls.length;
-      const noPunch = await send(previewForm(1, false, payload({ content: { punchline: '' } })));
-      assert.equal(noPunch.status, 400);
-      assert.match(((await noPunch.json()) as any).message, /punchline/i);
+      const badPunch = await send(previewForm(1, false, payload({ content: { punchline: 5 } })));
+      assert.equal(badPunch.status, 400);
+      assert.match(((await badPunch.json()) as any).message, /punchline/i);
       const notJson = await send(previewForm(1, false, 'not json'));
       assert.equal(notJson.status, 400);
       const f = previewForm(1, false);

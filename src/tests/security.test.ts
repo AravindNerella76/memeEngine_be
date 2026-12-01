@@ -371,8 +371,9 @@ describe('request validation', () => {
     rejects400(() => validateGenerateBody([]));
     rejects400(() => validateGenerateBody({}), /assets is required/);
     rejects400(() => validateGenerateBody({ assets: {} }), /content is required/);
+    // the punchline is optional: without one the reaction picture carries no words
     const noPunch: any = okBody(); delete noPunch.content.punchline;
-    rejects400(() => validateGenerateBody(noPunch), /punchline is required/);
+    assert.equal(validateGenerateBody(noPunch).content.punchline, '');
   });
 
   it('rejects wrong types, including NoSQL-style operator objects', () => {
@@ -447,14 +448,15 @@ describe('request validation', () => {
     assert.notEqual(a.role, 'reaction_punchline');
   });
 
-  it('upload payload: must be bounded JSON with a punchline', () => {
+  it('upload payload: must be bounded JSON; the punchline is optional', () => {
     const ok = validateUploadPayload(JSON.stringify({ content: { topic: 'x', punchline: 'p', itemLabels: ['a', ''] }, layout: { memeType: 'comparison', arrangement: 'auto' }, subjectLabels: ['A'] }));
     assert.equal(ok.content.punchline, 'p');
     rejects400(() => validateUploadPayload(undefined), /required/);
     rejects400(() => validateUploadPayload(''), /required/);
     rejects400(() => validateUploadPayload('{bad json'), /Invalid JSON/);
     rejects400(() => validateUploadPayload('[]'), /JSON object/);
-    rejects400(() => validateUploadPayload('{}'), /punchline/);
+    assert.equal(validateUploadPayload(JSON.stringify({ content: { topic: 'x' } })).content.punchline, '', 'no punchline: the reaction picture alone');
+    rejects400(() => validateUploadPayload(JSON.stringify({ content: { topic: 'x', punchline: 7 } })), /punchline/);
     rejects400(() => validateUploadPayload(JSON.stringify({ content: { punchline: 'x'.repeat(2000) } })), /too long/);
     rejects400(() => validateUploadPayload('x'.repeat(200 * 1024)), /too large/);
     rejects400(() => validateUploadPayload(['a'] as any), /required/);
@@ -464,7 +466,7 @@ describe('request validation', () => {
     const v = validateViralFields({ punchline: '  ఆ రోజు  నుంచి  ', reactionContext: ' * ctx ', fontFamily: 'Arial Black' });
     assert.equal(v.punchline, 'ఆ రోజు  నుంచి');
     assert.equal(v.reactionContext, '* ctx');
-    rejects400(() => validateViralFields({ punchline: '   ' }), /punchline/);
+    assert.equal(validateViralFields({ punchline: '   ' }).punchline, '', 'only spaces is no punchline (it is optional)');
     rejects400(() => validateViralFields({ punchline: ['a', 'b'] as any }), /string/);
     rejects400(() => validateViralFields({ punchline: 'x', fontFamily: 'a;b' }), /fontFamily/);
     rejects400(() => validateViralFields({ punchline: 'x', reactionContext: 'y'.repeat(400) }), /too long/);

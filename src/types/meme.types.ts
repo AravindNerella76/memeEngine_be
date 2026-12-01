@@ -68,7 +68,7 @@ export interface MemeContent {
   supportingText?: string;         // Additional bullet points or notes
   bulletPoints?: string[];         // Multiple update points (e.g. 1st half, interval, etc.)
   reactionContext?: string;        // E.g. "* BOSS AND AKHIL"
-  punchline: string;               // Telugu punchline (e.g. "EKKESARU AYYA OKA METTU EKKESAV")
+  punchline: string;               // '' = none (the reaction picture alone). Telugu punchline (e.g. "EKKESARU AYYA OKA METTU EKKESAV")
   itemLabels?: string[];           // Per-image subcaptions (e.g. "7 GATES OF VAIKUNTAM", "931 CRORES")
 }
 
