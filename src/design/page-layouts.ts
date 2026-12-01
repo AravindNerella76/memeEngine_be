@@ -120,7 +120,8 @@ export const PAGE_LAYOUTS: PageLayout[] = [
 /** What the studio needs to offer a page layout (the layout function stays on the server). */
 export function pageLayoutSummary(p: PageLayout) {
   const { layout, ...rest } = p;
-  return rest;
+  // the share of the canvas this layout gives the reaction panel (the studio's size slider starts from it)
+  return { ...rest, reactionHeightRatio: layout(p.slots || p.minSlots).reactionHeightRatio ?? null };
 }
 
 export function pageLayout(id: string | null | undefined): PageLayout | null {

@@ -133,7 +133,7 @@ The server draws the text, so emoji must not depend on the machine having an emo
 
 ## Manual memes in the studio: live preview
 
-`POST /api/memes/upload-and-preview` takes exactly the body of `upload-and-generate` and answers `{ image, width, height }`: the meme laid out and rendered as it will be, **in memory**. No record is saved, no file is kept (the uploaded copies are deleted whatever happens), so trying a change leaves nothing in My Memes. At most two previews are drawn at once (`429` otherwise). The Create page redraws it a moment after you stop typing, sending the pictures at preview size (same proportions), and shows what the engine objects to (a headline that cannot fit) before you press Generate.
+`POST /api/memes/upload-and-preview` takes exactly the body of `upload-and-generate` and answers `{ image, width, height }`: the meme laid out and rendered as it will be, **in memory**. No record is saved, no file is kept (the uploaded copies are deleted whatever happens), so trying a change leaves nothing in My Memes. At most two previews are drawn at once (`429` otherwise). The body's `layout.reactionHeightRatio` (0.15 to 0.6) sets the reaction panel's share of the height, and wins over the size of a chosen page or saved layout. The Create page redraws it a moment after you stop typing, sending the pictures at preview size (same proportions), and shows what the engine objects to (a headline that cannot fit) before you press Generate.
 
 ## Replacing images (no manual editor)
 

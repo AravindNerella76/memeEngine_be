@@ -559,13 +559,15 @@ export class MemeController {
   private async resolveLayout(layout: Partial<LayoutConfiguration> | undefined, subjectCount: number, hasHeadline: boolean): Promise<Partial<LayoutConfiguration> | undefined> {
     if (!layout) return layout;
     const { preset, formatId, ...rest } = layout;
+    // a reaction panel size the owner chose (the studio's slider) wins over the layout's own
+    const chosen = rest.reactionHeightRatio !== undefined ? { reactionHeightRatio: rest.reactionHeightRatio } : {};
     const p = pageLayout(preset);
     if (p) {
       if (subjectCount < p.minSlots || subjectCount > p.maxSlots) {
         const need = p.slots ? `${p.slots}` : `${p.minSlots} to ${p.maxSlots}`;
         throw new BadRequestException(`The layout "${p.name}" needs ${need} subject images; there ${subjectCount === 1 ? 'is' : 'are'} ${subjectCount}.`);
       }
-      return { ...rest, memeType: p.memeType, ...p.layout(subjectCount) };
+      return { ...rest, memeType: p.memeType, ...p.layout(subjectCount), ...chosen };
     }
     if (formatId) {
       const f = this.formats ? await this.formats.get(formatId) : null;
@@ -573,7 +575,7 @@ export class MemeController {
       if (f.slotCount !== subjectCount) {
         throw new BadRequestException(`The layout "${f.name || 'Unnamed layout'}" needs ${f.slotCount} subject images; there ${subjectCount === 1 ? 'is' : 'are'} ${subjectCount}.`);
       }
-      return { ...rest, ...FormatLibraryService.layoutFor(f, hasHeadline), formatId };
+      return { ...rest, ...FormatLibraryService.layoutFor(f, hasHeadline), ...chosen, formatId };
     }
     return rest;
   }

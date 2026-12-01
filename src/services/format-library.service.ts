@@ -25,6 +25,8 @@ export interface FormatSummary {
   hasHeader: boolean;
   hasStatement: boolean;
   hasReactionPanel: boolean;
+  /** The share of the canvas this layout gives the reaction panel; null = decided by the picture's shape. */
+  reactionHeightRatio: number | null;
   usageCount: number;
   thumbnailUrl: string | null;
   createdAt?: Date;
@@ -99,6 +101,7 @@ export class FormatLibraryService {
       status: doc.name ? 'named' : 'unnamed',
       source: doc.source,
       ...base,
+      reactionHeightRatio: typeof doc.reactionHeightRatio === 'number' ? doc.reactionHeightRatio : null,
       usageCount: doc.usageCount || 0,
       thumbnailUrl: doc.thumbnailFile ? `/output/${doc.thumbnailFile}` : null,
       createdAt: doc.createdAt

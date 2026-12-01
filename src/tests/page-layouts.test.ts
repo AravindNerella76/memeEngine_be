@@ -14,7 +14,8 @@ import { CanvasRendererService } from '../services/canvas-renderer.service';
 import { layoutAndRender } from '../services/render-pipeline';
 import { defaultSettings } from '../design/settings';
 import { designFromSettings, layoutStyleFromDesign } from '../design/render-style';
-import { PAGE_LAYOUTS, pageLayout, pairRows } from '../design/page-layouts';
+import { PAGE_LAYOUTS, pageLayout, pageLayoutSummary, pairRows } from '../design/page-layouts';
+import { MemeController } from '../controllers/meme.controller';
 import { WhatsAppService } from '../services/whatsapp.service';
 import { FormatLibraryService } from '../services/format-library.service';
 import { loadConfig, setConfigForTests } from '../config/app-config';
@@ -74,6 +75,37 @@ describe('page layouts: geometry', () => {
       assert.ok(p.minSlots <= p.maxSlots && p.maxSlots <= 8);
       if (p.slots) assert.equal(p.slots, p.minSlots);
       assert.equal(p.layout(p.minSlots).preset, p.id);
+    }
+  });
+});
+
+describe('page layouts: a reaction size the owner chose', () => {
+  const controller: any = new MemeController({} as any, {} as any, {} as any, {} as any, undefined);
+  const resolve = (layout: any, n: number) => controller.resolveLayout(layout, n, true);
+
+  it('wins over the layout\'s own size; without one the layout\'s size is used', async () => {
+    const own = await resolve({ preset: 'three_band' }, 3);
+    assert.equal(own.reactionHeightRatio, 0.3);
+    const chosen = await resolve({ preset: 'three_band', reactionHeightRatio: 0.45 }, 3);
+    assert.equal(chosen.reactionHeightRatio, 0.45);
+    assert.equal(chosen.statementBand, true, 'everything else of the layout stays');
+    const free = await resolve({ arrangement: 'auto', reactionHeightRatio: 0.28 }, 2);
+    assert.equal(free.reactionHeightRatio, 0.28);
+  });
+
+  it('is told to the studio with each ready-made layout', () => {
+    for (const p of PAGE_LAYOUTS) {
+      const summary = pageLayoutSummary(p);
+      assert.equal(summary.reactionHeightRatio, p.layout(p.slots || p.minSlots).reactionHeightRatio ?? null, p.id);
+      assert.ok(!('layout' in summary), 'the layout function stays on the server');
+    }
+  });
+
+  it('gives the reaction panel that share of the canvas', () => {
+    for (const ratio of [0.25, 0.55]) {
+      const l = engine.calculateLayout({ memeType: 'trending_news', subjectCount: 2, reactionHeightRatio: ratio, style: style() });
+      assert.equal(l.reactionBox!.height, Math.round(l.canvasHeight * ratio));
+      assert.ok(l.subjectSlots.every(s => s.box.y + s.box.height <= l.reactionBox!.y), 'pictures end above the reaction');
     }
   });
 });
