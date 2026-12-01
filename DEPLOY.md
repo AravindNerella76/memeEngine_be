@@ -140,6 +140,10 @@ Those two paths stay reachable without a session on purpose, and each checks its
   force either engine). Pictures are sent to Google for analysis. A free key has low per-minute limits, and one
   viral adaptation makes many calls, so enable billing on the key for smooth use. Without either engine, hosting
   still serves the gallery, Settings, manual Create and Instagram publishing, but **Viral Adaptation will not work**.
+- **Claude for the helper tasks (optional).** `VISION_HELPER_BACKEND=claude-api` with `ANTHROPIC_API_KEY` sends
+  reaction tagging, reaction suggestions and edit instructions to the Claude API (`claude-sonnet-5-5` unless
+  `CLAUDE_MODEL` says otherwise). Those reaction pictures and texts then go to Anthropic. It does not replace the
+  engine above: Viral Adaptation still needs `agy` or Gemini.
 - **Verified here:** the sign-in logic, cookie flags, lockout, Host/Origin rules and public/private route split
   were tested against a scratch server by simulating the public host name and a proxy's `X-Forwarded-For`. A real
   Caddy/nginx deployment with a real certificate was **not** tested; follow section 5 on your own deployment.

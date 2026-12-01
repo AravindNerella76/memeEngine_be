@@ -21,6 +21,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.16.0",
     "@hyzyla/pdfium": "3.0.0",
     "@napi-rs/canvas": "^1.1.1",
     "@nestjs/common": "^10.4.22",

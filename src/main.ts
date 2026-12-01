@@ -142,6 +142,13 @@ async function bootstrap() {
       if (!cfg.auth.cookieSecure) console.warn('WARNING: the session cookie is not marked Secure (AUTH_COOKIE_SECURE=false). Serve the app over HTTPS and set APP_PUBLIC_URL=https://...');
     }
   }
+  if (cfg.vision.helperBackend === 'claude-api') {
+    console.log(
+      cfg.vision.anthropicApiKey
+        ? `Helper tasks (reaction tagging, suggestions, edit instructions): Claude API (${cfg.vision.claude?.model}).`
+        : 'WARNING: VISION_HELPER_BACKEND=claude-api but no usable ANTHROPIC_API_KEY is set. Auto-tagging is off; suggestions and edit instructions use keywords only.'
+    );
+  }
   if (cfg.vision.backend === 'gemini-api') {
     console.log(
       cfg.vision.geminiApiKey

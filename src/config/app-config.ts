@@ -10,6 +10,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { normalizePhoneList } from './phone-list';
 import { GEMINI_DEFAULT_BASE, GEMINI_DEFAULT_MODEL, GEMINI_THINKING_LEVELS, GeminiModelSettings, GeminiThinking } from '../vision/vision-gemini-api';
+import { CLAUDE_DEFAULT_MODEL, CLAUDE_EFFORT_LEVELS, ClaudeEffort, ClaudeModelSettings } from '../vision/vision-claude-api';
 
 export const BACKEND_ROOT = path.resolve(__dirname, '..', '..');
 
@@ -43,6 +44,11 @@ export interface VisionConfig {
   geminiApiBase?: string;
   /** Gemini model ids and thinking levels per task (the CLI model names above are not used by the API). */
   gemini?: GeminiModelSettings;
+  /** VISION_HELPER_BACKEND=claude-api sends the helper tasks (tagging, suggestions, edit instructions) to Claude. Missing = the main engine does them. */
+  helperBackend?: 'claude-api';
+  /** Claude API key (ANTHROPIC_API_KEY). Used only for the helper tasks. Never logged or sent to the browser. */
+  anthropicApiKey?: string;
+  claude?: ClaudeModelSettings;
   analysisModel: string;
   verifyModel: string;
   instructionModel: string;
@@ -384,6 +390,18 @@ function thinking(env: NodeJS.ProcessEnv, key: string, fallback: GeminiThinking)
   return found || fallback;
 }
 
+function claudeEffort(env: NodeJS.ProcessEnv): ClaudeEffort {
+  const v = (str(env, 'CLAUDE_EFFORT') || '').toLowerCase();
+  // the helper tasks are short and simple, so they default to low effort
+  return CLAUDE_EFFORT_LEVELS.find(l => l === v) || 'low';
+}
+
+/** Opt-in only: a key on its own changes nothing. */
+function helperBackend(env: NodeJS.ProcessEnv): VisionConfig['helperBackend'] {
+  const want = (str(env, 'VISION_HELPER_BACKEND') || '').toLowerCase();
+  return want === 'claude-api' || want === 'claude' ? 'claude-api' : undefined;
+}
+
 /** Chooses the vision engine: an explicit VISION_BACKEND wins; otherwise the CLI when found, else the API when a key exists. */
 export function resolveVisionBackend(env: NodeJS.ProcessEnv, cliFound: boolean, hasKey: boolean): VisionBackend {
   const want = (str(env, 'VISION_BACKEND') || 'auto').toLowerCase();
@@ -407,6 +425,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   // a key was provided but could not be used: say so (otherwise the failure is silent)
   const geminiKeyIgnored = Boolean(rawKey) && !geminiApiKey;
   const visionBackend = resolveVisionBackend(env, Boolean(cli.cliPath), Boolean(geminiApiKey));
+
+  const rawClaudeKey = cleanKey(str(env, 'ANTHROPIC_API_KEY'));
+  const anthropicApiKey = rawClaudeKey && GEMINI_KEY_RE.test(rawClaudeKey) ? rawClaudeKey : undefined;
 
   const keyed: string[] = [];
   const tmdbApiKey = str(env, 'TMDB_API_KEY');
@@ -463,7 +484,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         analysisThinking: thinking(env, 'GEMINI_ANALYSIS_THINKING', 'MEDIUM'),
         verifyThinking: thinking(env, 'GEMINI_VERIFY_THINKING', 'LOW'),
         instructionThinking: thinking(env, 'GEMINI_INSTRUCTION_THINKING', 'LOW')
-      }
+      },
+      helperBackend: helperBackend(env),
+      anthropicApiKey,
+      claude: { model: model(env, 'CLAUDE_MODEL', CLAUDE_DEFAULT_MODEL), effort: claudeEffort(env) }
     },
     discovery: {
       enabledProviders,
@@ -624,6 +648,8 @@ export function describeConfig(cfg: AppConfig): Record<string, unknown> {
       cfg.vision.backend === 'gemini-api' && cfg.vision.gemini
         ? { analysis: cfg.vision.gemini.analysisModel, verify: cfg.vision.gemini.verifyModel, instruction: cfg.vision.gemini.instructionModel }
         : { analysis: cfg.vision.analysisModel, verify: cfg.vision.verifyModel, instruction: cfg.vision.instructionModel },
+    visionHelperBackend: cfg.vision.helperBackend || 'main engine',
+    claudeKeyConfigured: Boolean(cfg.vision.anthropicApiKey),
     visionVerifyCandidates: cfg.vision.verifyCandidates,
     providers: cfg.discovery.enabledProviders,
     rightsPolicy: cfg.discovery.rightsPolicy,

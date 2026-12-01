@@ -266,8 +266,8 @@ export class ReactionIntelligenceService {
   /** Starts tagging in the background (returns at once). A run already going is simply reported. */
   async startTagging(opts: { ids?: string[]; onlyUntagged: boolean }): Promise<{ started: boolean; status: TagJobStatus }> {
     if (this.job.running) return { started: false, status: this.status() };
-    if (!this.runner.isConfigured()) {
-      throw new ServiceUnavailableException({ statusCode: 503, code: 'vision_unavailable', message: 'Auto-tagging needs the AI vision model (the agy CLI or GEMINI_API_KEY on the server). See the Health page.' });
+    if (!this.runner.isConfigured('reaction_tagging')) {
+      throw new ServiceUnavailableException({ statusCode: 503, code: 'vision_unavailable', message: 'Auto-tagging needs the AI vision model (the agy CLI or GEMINI_API_KEY on the server, or ANTHROPIC_API_KEY when Claude does the helper tasks). See the Health page.' });
     }
     const filter: Record<string, unknown> = {};
     if (opts.ids) filter.imageId = { $in: opts.ids };
@@ -313,7 +313,7 @@ export class ReactionIntelligenceService {
     const code = this.makeCode();
     const prepared = await prepareImageForVision(data, { code, maxSide: 640 });
     const cfg = getConfig().vision;
-    const { value } = await this.runner.runJsonTask({
+    const { value, calls } = await this.runner.runJsonTask({
       purpose: 'reaction_tagging',
       model: cfg.verifyModel,
       prompt: buildTagPrompt(),
@@ -322,7 +322,9 @@ export class ReactionIntelligenceService {
       maxAttempts: 2,
       validate: json => validateTagAnswer(json, code)
     });
-    await this.model.updateOne({ imageId }, { $set: { autoTags: { ...value, model: cfg.verifyModel, taggedAt: new Date() } } }).exec();
+    // record the model that really answered (the configured CLI name is only what was asked for there)
+    const taggedBy = calls?.[calls.length - 1]?.model || cfg.verifyModel;
+    await this.model.updateOne({ imageId }, { $set: { autoTags: { ...value, model: taggedBy, taggedAt: new Date() } } }).exec();
     return value;
   }
 
@@ -351,7 +353,7 @@ export class ReactionIntelligenceService {
     let chosen: Array<{ category: string; why: string }> = [];
     let moods: string[] = [];
     let note: string | undefined;
-    if (this.runner.isConfigured()) {
+    if (this.runner.isConfigured('reaction_suggestion')) {
       try {
         const names = new Map(folders.map(f => [f.category.toLowerCase(), f.category]));
         const { value } = await this.runner.runJsonTask({

@@ -3,7 +3,8 @@
  *  - the Antigravity CLI (agy), run as a sandboxed, single-purpose process (default on the owner's PC);
  *  - the Gemini API (vision-gemini-api.ts), used when no CLI is installed and a GEMINI_API_KEY is set, so a
  *    hosted server can run the same tasks.
- * Retries, the concurrency limit, JSON extraction and the caller's validator are shared by both engines.
+ * With VISION_HELPER_BACKEND=claude-api the helper tasks go to the Claude API (vision-claude-api.ts) instead.
+ * Retries, the concurrency limit, JSON extraction and the caller's validator are shared by all engines.
  *
  * The rest of this comment describes the CLI engine:
  *
@@ -18,6 +19,7 @@
  *  - is deleted afterwards (images, transcripts, CLI state).
  */
 import { Injectable, Logger } from '@nestjs/common';
+import Anthropic from '@anthropic-ai/sdk';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
@@ -25,6 +27,7 @@ import * as path from 'path';
 import { getConfig, VisionConfig } from '../config/app-config';
 import { buildChildEnv, buildCliSettings } from './vision-sandbox';
 import { GEMINI_DEFAULT_BASE, GEMINI_DEFAULT_MODEL, GeminiFailure, GeminiRequestError, buildGeminiRequestBody, classifyGeminiHttpError, geminiModelFor, isGeminiFailure, parseGeminiResponse, redactKey } from './vision-gemini-api';
+import { CLAUDE_DEFAULT_MODEL, CLAUDE_HELPER_PURPOSES, ClaudeModelSettings, buildClaudeRequest, classifyClaudeError, parseClaudeResponse } from './vision-claude-api';
 
 export type VisionPurpose = 'reference_analysis' | 'candidate_verification' | 'instruction_interpretation' | 'reaction_tagging' | 'reaction_suggestion' | 'probe';
 
@@ -165,17 +168,33 @@ export class VisionCliRunner {
     return this.cfgOverride ?? getConfig().vision;
   }
 
-  /** The engine in use ('cli' unless the configuration says otherwise). */
+  /** The main engine ('cli' unless the configuration says otherwise). */
   get backend(): 'cli' | 'gemini-api' {
     return this.cfg.backend === 'gemini-api' ? 'gemini-api' : 'cli';
   }
 
-  isConfigured(): boolean {
-    if (this.backend === 'gemini-api') return Boolean(this.cfg.geminiApiKey);
+  /** The engine that runs this kind of task. */
+  engineFor(purpose?: VisionPurpose): 'cli' | 'gemini-api' | 'claude-api' {
+    if (purpose && this.cfg.helperBackend === 'claude-api' && CLAUDE_HELPER_PURPOSES.includes(purpose)) return 'claude-api';
+    return this.backend;
+  }
+
+  /** Can this kind of task run? Without a purpose: the main engine. */
+  isConfigured(purpose?: VisionPurpose): boolean {
+    const engine = this.engineFor(purpose);
+    if (engine === 'claude-api') return Boolean(this.cfg.anthropicApiKey);
+    if (engine === 'gemini-api') return Boolean(this.cfg.geminiApiKey);
     return Boolean(this.cfg.cliPath && fs.existsSync(this.cfg.cliPath));
   }
 
-  describe(): { configured: boolean; backend: 'cli' | 'gemini-api'; cliPath: string | null; source: string; models: Record<string, string>; keyIgnored: boolean } {
+  private get claudeSettings(): ClaudeModelSettings {
+    return this.cfg.claude || { model: CLAUDE_DEFAULT_MODEL, effort: 'low' };
+  }
+
+  describe(): {
+    configured: boolean; backend: 'cli' | 'gemini-api'; cliPath: string | null; source: string; models: Record<string, string>; keyIgnored: boolean;
+    helper: { backend: 'claude-api'; configured: boolean; model: string } | null;
+  } {
     const api = this.backend === 'gemini-api';
     const g = this.cfg.gemini;
     return {
@@ -186,15 +205,21 @@ export class VisionCliRunner {
       source: api ? 'GEMINI_API_KEY' : this.cfg.cliPathSource,
       models: api
         ? { analysis: g?.analysisModel || GEMINI_DEFAULT_MODEL, verify: g?.verifyModel || GEMINI_DEFAULT_MODEL, instruction: g?.instructionModel || GEMINI_DEFAULT_MODEL }
-        : { analysis: this.cfg.analysisModel, verify: this.cfg.verifyModel, instruction: this.cfg.instructionModel }
+        : { analysis: this.cfg.analysisModel, verify: this.cfg.verifyModel, instruction: this.cfg.instructionModel },
+      helper: this.cfg.helperBackend === 'claude-api'
+        ? { backend: 'claude-api', configured: Boolean(this.cfg.anthropicApiKey), model: this.claudeSettings.model }
+        : null
     };
   }
 
   async runJsonTask<T>(task: VisionJsonTask<T>): Promise<VisionJsonResult<T>> {
-    if (!this.isConfigured()) {
+    const engine = this.engineFor(task.purpose);
+    if (!this.isConfigured(task.purpose)) {
       throw new VisionError(
         'NOT_CONFIGURED',
-        this.backend === 'gemini-api'
+        engine === 'claude-api'
+          ? 'Claude is chosen for this task (VISION_HELPER_BACKEND=claude-api) but ANTHROPIC_API_KEY is missing or does not look like a key.'
+          : engine === 'gemini-api'
           ? this.cfg.geminiKeyIgnored
             ? 'GEMINI_API_KEY is set but does not look like a key (it must be one piece with no spaces or line breaks, no quotes). Paste the key again exactly as Google shows it.'
             : 'No Gemini API key is configured. Set GEMINI_API_KEY on the server (a key from Google AI Studio).'
@@ -210,14 +235,16 @@ export class VisionCliRunner {
       const meta: VisionCallMeta = { purpose: task.purpose, model: task.model, attempt, ok: false, durationMs: 0, deniedActions: [] };
       calls.push(meta);
       try {
-        const envelope = await this.withSlot(() => (this.backend === 'gemini-api' ? this.runGemini(task, meta) : this.runOnce(task, meta)));
+        const envelope = await this.withSlot(() =>
+          engine === 'claude-api' ? this.runClaude(task, meta) : engine === 'gemini-api' ? this.runGemini(task, meta) : this.runOnce(task, meta)
+        );
         const text = String(envelope.response ?? '');
         const json = extractJsonObject(text);
         const value = task.validate(json, text);
         meta.ok = true;
         meta.durationMs = Date.now() - started;
         this.logger.log(
-          `vision[${task.purpose}] ok model=${task.model} attempt=${attempt} ${(meta.durationMs / 1000).toFixed(1)}s ` +
+          `vision[${task.purpose}] ok model=${meta.model} attempt=${attempt} ${(meta.durationMs / 1000).toFixed(1)}s ` +
           `tokens in/out/think=${meta.inputTokens ?? '?'}/${meta.outputTokens ?? '?'}/${meta.thinkingTokens ?? '?'}` +
           (meta.deniedActions.length ? ` denied=${meta.deniedActions.join(',')}` : '')
         );
@@ -354,6 +381,39 @@ export class VisionCliRunner {
         throw e;
       }
     }
+  }
+
+  /** One call to the Claude API. The SDK retries rate limits and overloads itself, inside the task's time budget. */
+  private async runClaude<T>(task: VisionJsonTask<T>, meta: VisionCallMeta): Promise<CliEnvelope> {
+    const key = this.cfg.anthropicApiKey as string;
+    const settings = this.claudeSettings;
+    meta.model = settings.model;
+
+    let params: Anthropic.Beta.Messages.MessageCreateParamsNonStreaming;
+    try {
+      params = buildClaudeRequest(task.prompt, task.images, settings);
+    } catch (err: any) {
+      throw new VisionError('CLI_ERROR', err?.message || String(err));
+    }
+    const timeoutMs = task.timeoutMs ?? this.cfg.timeoutMs;
+    const started = Date.now();
+    let res: Anthropic.Beta.Messages.BetaMessage;
+    try {
+      const client = new Anthropic({ apiKey: key, authToken: null });
+      // the signal bounds the whole call, retries included
+      res = await client.beta.messages.create(params, { timeout: timeoutMs, signal: AbortSignal.timeout(timeoutMs) });
+    } catch (err) {
+      const f = classifyClaudeError(err, key, settings.model);
+      throw new VisionError(f.code, f.message, f.retryable);
+    }
+    const parsed = parseClaudeResponse(res);
+    if ('failure' in parsed) throw new VisionError(parsed.failure.code, parsed.failure.message, parsed.failure.retryable);
+    meta.model = parsed.value.model || settings.model;
+    meta.modelSeconds = (Date.now() - started) / 1000;
+    meta.inputTokens = parsed.value.inputTokens;
+    meta.outputTokens = parsed.value.outputTokens;
+    meta.thinkingTokens = parsed.value.thinkingTokens;
+    return { status: 'SUCCESS', response: parsed.value.text };
   }
 
   private runOnce<T>(task: VisionJsonTask<T>, meta: VisionCallMeta): Promise<CliEnvelope> {

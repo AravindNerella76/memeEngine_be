@@ -245,7 +245,7 @@ export class RegenerationService {
    * unavailable. Never returns operations that touch the punchline, reaction image or identities.
    */
   async interpret(instruction: string, ctx: InterpretationContext): Promise<InterpretationResult> {
-    if (this.runner.isConfigured()) {
+    if (this.runner.isConfigured('instruction_interpretation')) {
       try {
         const { value } = await this.runner.runJsonTask({
           purpose: 'instruction_interpretation',

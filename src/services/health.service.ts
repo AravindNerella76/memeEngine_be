@@ -68,7 +68,7 @@ export interface HealthFacts {
   };
   instagram: SanitizedInstagramAccount | null;
   publicBaseUrl: string;
-  vision: { configured: boolean; backend: string; source: string } | null;
+  vision: { configured: boolean; backend: string; source: string; helper?: { configured: boolean; model: string } | null } | null;
   providers: { id: string; label: string; enabled: boolean; keyConfigured: boolean; disabledReason: string | null; turnedOffInSettings?: boolean }[];
   usage: { provider: string; used: number | null; limit: number; error?: string }[];
   storage: { writable: boolean; error?: string; freeBytes: number | null; ephemeral: boolean };
@@ -244,6 +244,14 @@ export function buildHealth(f: HealthFacts): HealthReport {
       ? { id: 'vision', title: 'AI vision', status: 'ok', summary: f.vision.backend === 'gemini-api' ? 'Gemini API key set.' : 'Vision CLI found on this computer.' }
       : { id: 'vision', title: 'AI vision', status: 'bad', summary: 'Not found: Viral Adaptation cannot read references or verify pictures.', detail: 'Create Meme (manual) still works.', fix: { text: 'Install the vision CLI on this computer (or set VISION_CLI_PATH), or set GEMINI_API_KEY, then restart.' } }
   );
+  const helper = f.vision?.helper;
+  if (helper) {
+    engine.push(
+      helper.configured
+        ? { id: 'vision-helper', title: 'AI helper tasks', status: 'ok', summary: `Claude API key set (${helper.model}).` }
+        : { id: 'vision-helper', title: 'AI helper tasks', status: 'warn', summary: 'Claude is chosen but has no API key: auto-tagging is off, and suggestions and edit instructions use keywords only.', fix: { text: 'Set ANTHROPIC_API_KEY, or remove VISION_HELPER_BACKEND, then restart.' } }
+    );
+  }
   const enabled = f.providers.filter(p => p.enabled);
   engine.push(
     enabled.length
