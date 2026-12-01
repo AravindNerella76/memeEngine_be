@@ -14,6 +14,9 @@ export type WhatsAppState =
   | 'AWAITING_RETRY'
   // the owner tapped "Change punchline" on the review message: the next text is the new punchline
   | 'AWAITING_NEW_PUNCHLINE'
+  // "Schedule" under a finished meme: asking when it should go out, then confirming that time
+  | 'SCHEDULE_TIME'
+  | 'SCHEDULE_CONFIRM'
   // viral flow: discovery could not find a verified picture, the user is asked to send one
   | 'AWAITING_SLOT_IMAGE'
   // reaction library: browsing folders / choosing a picture from a numbered sheet
@@ -167,6 +170,24 @@ export class WhatsAppSession {
 
   @Prop({ type: String, default: null })
   lastGeneratedCaption: string | null;
+
+  /**
+   * The ids of the last messages handled for this chat (at most 50). Meta can deliver one message more than once, also
+   * after the server restarted (when the in-memory list is gone): a message whose id is here is not handled twice.
+   */
+  @Prop({ type: [String], default: [] })
+  recentMessageIds: string[];
+
+  /** The time the owner chose for the meme waiting for approval, until they confirm it (SCHEDULE_CONFIRM). */
+  @Prop({ type: Date, default: null })
+  pendingScheduleAt: Date | null;
+
+  /** The planned posts last listed by "Scheduled", in list order (so "Cancel 2" means the second one shown). */
+  @Prop({ type: [String], default: [] })
+  scheduleIds: string[];
+
+  /** Set by Mongoose (timestamps): when the chat last changed. A draft untouched for a day is cleared on the next message. */
+  updatedAt?: Date;
 }
 
 export const WhatsAppSessionSchema = SchemaFactory.createForClass(WhatsAppSession);

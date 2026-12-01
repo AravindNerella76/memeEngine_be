@@ -148,6 +148,12 @@ export interface WhatsAppConfig {
    */
   alertTemplate?: string;
   alertTemplateLang: string;
+  /**
+   * WHATSAPP_TIMEZONE (default Asia/Kolkata): the zone of times typed in the chat ("schedule 7pm") and of the times the
+   * bot shows back. WhatsApp does not tell the bot where the person is. A name this server does not know falls back to
+   * the default.
+   */
+  timezone: string;
 }
 
 /** Web push (notifications with the tab closed). Keys are generated and saved in the database when not set here. */
@@ -259,6 +265,17 @@ export interface RuntimeOverrides {
 }
 
 const MODEL_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/i;
+
+/** An IANA zone name this server's Intl knows ("Asia/Kolkata"), or undefined. */
+function knownTimeZone(v: string | undefined): string | undefined {
+  if (!v) return undefined;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: v });
+    return v;
+  } catch {
+    return undefined;
+  }
+}
 
 function str(env: NodeJS.ProcessEnv, key: string): string | undefined {
   let v = env[key];
@@ -511,7 +528,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       appSecret: str(env, 'WHATSAPP_APP_SECRET') || str(env, 'META_APP_SECRET'),
       displayPhone: str(env, 'WHATSAPP_DISPLAY_PHONE'),
       alertTemplate: str(env, 'WHATSAPP_ALERT_TEMPLATE'),
-      alertTemplateLang: str(env, 'WHATSAPP_ALERT_TEMPLATE_LANG') || 'en'
+      alertTemplateLang: str(env, 'WHATSAPP_ALERT_TEMPLATE_LANG') || 'en',
+      timezone: knownTimeZone(str(env, 'WHATSAPP_TIMEZONE')) || 'Asia/Kolkata'
     },
     push: {
       vapidPublicKey: str(env, 'VAPID_PUBLIC_KEY'),

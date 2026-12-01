@@ -18,7 +18,10 @@ import { MemeEngineService } from './meme-engine.service';
 import { ImageSelectionService } from './image-selection.service';
 import { FormatLibraryService, FormatSummary } from './format-library.service';
 import { WhatsAppCredentialsService } from './whatsapp-credentials.service';
-import { validateUploadPayload } from '../security/request-validation';
+import { validateScheduleCreate, validateUploadPayload } from '../security/request-validation';
+import { PostSchedulerService, ScheduledPostView } from './post-scheduler.service';
+import { InsightsService } from './insights.service';
+import { TIME_EXAMPLES, describeWhen, parseScheduleTime, shortWhen, untilText } from './whatsapp-schedule-time';
 import type { UploadedAsset } from '../types/meme.types';
 import { ConvertedFrom, MAX_CONVERT_INPUT_BYTES, normalizeImageBuffer } from '../security/image-normalize';
 import { SafeFetchError, safeFetch } from '../security/safe-fetch';
@@ -85,6 +88,8 @@ const STATE_WORDS: Record<string, string> = {
   AWAITING_APPROVAL: 'Your meme is ready and waiting for you',
   AWAITING_RETRY: 'Waiting for Retry',
   AWAITING_NEW_PUNCHLINE: 'Waiting for your new punchline',
+  SCHEDULE_TIME: 'Choosing when to post your meme',
+  SCHEDULE_CONFIRM: 'Confirming when to post your meme',
   AWAITING_SLOT_IMAGE: 'Waiting for a picture of your own',
   AWAITING_FRAMING: 'Waiting for you to choose a frame',
   LIBRARY_FOLDERS: 'Browsing your reaction library',
@@ -180,7 +185,11 @@ export class WhatsAppService {
     // "Send this code to sign in" for the studio's sign-in page, and "Sign out everywhere"
     @Optional() private readonly login?: WhatsAppLoginService,
     // A pasted Instagram post link becomes that post's picture
-    @Optional() private readonly instagramLinks?: InstagramLinkService
+    @Optional() private readonly instagramLinks?: InstagramLinkService,
+    // "Schedule 7pm" under a finished meme: the studio's planner posts it then, with every app closed
+    @Optional() private readonly scheduler?: PostSchedulerService,
+    // the best posting hours (from past posts), offered as tap choices when no time is given
+    @Optional() private readonly insights?: InsightsService
   ) {
     if (!fs.existsSync(this.mediaDir)) {
       fs.mkdirSync(this.mediaDir, { recursive: true });
@@ -697,6 +706,12 @@ export class WhatsAppService {
       });
     }
 
+    // Meta can deliver a message again after a restart, when the in-memory list of handled ids is gone: once only
+    if (!(await this.firstDelivery(session, message?.id))) {
+      this.logger.log(`WhatsApp message ${message.id} from ${from} was already handled; ignoring the repeat delivery.`);
+      return;
+    }
+
     const type = message.type;
 
     // Blue ticks and "typing…" straight away, so the person sees the bot has their message
@@ -714,6 +729,19 @@ export class WhatsAppService {
         if (!['retry', 'try again', 'reset', 'cancel', 'clear', 'new', 'discard', 'status', 'help', 'menu'].includes(word)) return;
       }
     }
+
+    // The same for a layout that was being learned: without this the chat answered "still analysing" forever
+    if (session.state === 'LAYOUT_ANALYZING' && !this.layoutJobs.has(from)) {
+      session.state = 'LAYOUT_EXAMPLE';
+      await session.save();
+      await this.sendTextMessage(from, '⚠️ I lost track of the layout I was learning (the server restarted). Send the example meme again, or *Reset*.');
+      // a picture is the example; of text, only a command carries on
+      const word = type === 'text' ? String(message.text?.body || '').trim().toLowerCase() : '';
+      if (type !== 'image' && type !== 'document' && !['reset', 'cancel', 'clear', 'new', 'discard', 'status', 'help', 'menu'].includes(word)) return;
+    }
+
+    // A draft left for a day is not mistaken for today's: the next message starts fresh (unless it continues that draft)
+    await this.clearIfStale(session, from, message);
 
     // A tap on a list row or a button: the frame question, or an action under a finished meme
     if (type === 'interactive') {
@@ -771,10 +799,11 @@ export class WhatsAppService {
         `📎 *Best quality:* send pictures as a *Document* (📎 → Document): JPG, PNG, WebP, HEIC or PDF. ` +
         `You can also paste a direct image link.\n\n` +
         `📐 *Layouts:* send *Layouts* to see your saved meme layouts, or *New layout* to teach me one from an example meme.\n\n` +
-        `Under a finished meme: tap *Publish*, *Change punchline* or *Discard*.\n\n` +
+        `Under a finished meme: tap *Publish*, *Change punchline* or *Discard*, or send *Library* to try one of your saved reactions on it.\n\n` +
         `Commands:\n` +
         `• *Approve* — Publish pending meme to Instagram (@kanyaraasi_memes)\n` +
         `• *Caption: your text* — Use your own Instagram caption\n` +
+        `• *Schedule 7pm* — Post the meme later instead of now (*Scheduled* lists planned posts, *Cancel 2* cancels one)\n` +
         `• *Retry* — Run the last meme again if it failed\n` +
         `• *Reset* — Clear current draft and start fresh\n` +
         `• *Status* — Check current state
@@ -792,6 +821,26 @@ export class WhatsAppService {
       await this.sendTextMessage(from, '👍 Kept the punchline as it was.');
       await this.sendReviewActions(session, from);
       return;
+    }
+
+    // Choosing or confirming a time for the meme: everything typed is about that (Cancel goes back to the meme, unlike
+    // Reset, which throws it away). Status and Reset keep their meaning.
+    if (WhatsAppService.SCHEDULE_STATES.includes(session.state) && !['reset', 'clear', 'new', 'discard', 'status'].includes(lower)) {
+      await this.handleScheduleText(session, from, text, lower);
+      return;
+    }
+
+    // Planned posts: "Scheduled" lists them, "Cancel 2" cancels the second one listed (only where text is not an answer)
+    if (WhatsAppService.PLAN_LIST_STATES.includes(session.state)) {
+      if (/^(scheduled|planned|planner|my schedule|schedule list|planned posts|queue)$/.test(lower)) {
+        await this.listPlannedPosts(session, from);
+        return;
+      }
+      const cancelOne = /^cancel(?: post)? #?(\d{1,2})$/.exec(lower);
+      if (cancelOne && session.scheduleIds?.length) {
+        await this.cancelPlannedPost(session, from, Number(cancelOne[1]));
+        return;
+      }
     }
 
     // Command: RESET / CANCEL / DISCARD (a meme still being made is dropped, not delivered into the fresh chat)
@@ -818,7 +867,10 @@ export class WhatsAppService {
         `Reference Image: ${session.referenceImagePath ? '✅ Ready' : '❌ Not set'}\n` +
         `Reaction Image: ${session.reactionImagePath ? `✅ Ready${session.reactionLibraryId ? ' (from your library)' : ''}` : '❌ Not set'}\n` +
         (session.reactionFraming ? `Framing: ${describeFraming(session.reactionFraming as ReactionFraming)}\n` : '') +
-        `Punchline: ${session.punchline ? `"${session.punchline}"` : '❌ Not set'}`
+        `Punchline: ${session.punchline ? `"${session.punchline}"` : '❌ Not set'}` +
+        (this.staleFor(session) !== null
+          ? `\n\n🕰️ _Last changed ${this.ago(this.staleFor(session) as number)}. Your next message starts fresh, unless it is ${session.state === 'AWAITING_RETRY' ? '*Retry*' : session.lastGeneratedMemeId ? '*Publish*' : '*Status*'}._`
+          : '')
       );
       return;
     }
@@ -838,6 +890,13 @@ export class WhatsAppService {
       }
       session.punchline = text;
       await this.runAgain(session, from);
+      return;
+    }
+
+    // "Schedule" (or "Schedule 7pm") under a finished meme: the planner posts it later instead of now
+    const plan = /^(?:schedule|plan|post later|post at|post on)\b\s*(.*)$/s.exec(lower);
+    if (plan && session.state === 'AWAITING_APPROVAL' && session.lastGeneratedMemeId) {
+      await this.startSchedule(session, from, plan[1].trim());
       return;
     }
 
@@ -1008,6 +1067,74 @@ export class WhatsAppService {
     return false;
   }
 
+  /**
+   * True the first time this message id reaches this chat. The ids live on the session (the last 50), so a delivery Meta
+   * repeats after a restart is still recognised. Never drops a message: when the record cannot be written, it is handled.
+   */
+  private async firstDelivery(session: WhatsAppSessionDocument, messageId: unknown): Promise<boolean> {
+    const id = messageId ? String(messageId) : '';
+    if (!id || !(session as any)?._id) return true; // nothing to record against
+    try {
+      const res: any = await this.sessionModel.updateOne(
+        { _id: (session as any)._id, recentMessageIds: { $ne: id } },
+        { $push: { recentMessageIds: { $each: [id], $slice: -WhatsAppService.RECENT_IDS_KEPT } } }
+      );
+      return Number(res?.modifiedCount ?? res?.nModified ?? 1) > 0;
+    } catch (err: any) {
+      this.logger.warn(`Could not record WhatsApp message ${id} as handled (${err?.message || err}); handling it anyway.`);
+      return true;
+    }
+  }
+
+  private static readonly RECENT_IDS_KEPT = 50;
+  /** A draft untouched for this long is cleared by the next message that does not continue it. */
+  private static readonly STALE_DRAFT_MS = 24 * 3600 * 1000;
+  /** States where nothing is waiting on the person (or a run is handled elsewhere): never "stale". */
+  private static readonly NEVER_STALE = ['IDLE', 'GENERATING'];
+
+  /** How long ago the chat last changed, when that is longer than a day and something is waiting; otherwise null. */
+  private staleFor(session: WhatsAppSessionDocument): number | null {
+    if (WhatsAppService.NEVER_STALE.includes(session.state)) return null;
+    const at = session.updatedAt ? new Date(session.updatedAt).getTime() : NaN;
+    if (!Number.isFinite(at)) return null;
+    const age = Date.now() - at;
+    return age >= WhatsAppService.STALE_DRAFT_MS ? age : null;
+  }
+
+  private ago(ms: number): string {
+    const hours = Math.max(1, Math.round(ms / 3_600_000));
+    return hours < 48 ? `${hours} hour${hours === 1 ? '' : 's'} ago` : `${Math.round(hours / 24)} days ago`;
+  }
+
+  /** The messages that carry an old draft on rather than start something new: Retry, Publish, the old meme's buttons, Status, Reset. */
+  private continuesStaleDraft(session: WhatsAppSessionDocument, message: any): boolean {
+    const word = message?.type === 'text' ? String(message.text?.body || '').trim().toLowerCase() : '';
+    const tap = message?.type === 'interactive' ? String(message.interactive?.button_reply?.id || message.interactive?.list_reply?.id || '') : '';
+    if (['status', 'reset', 'cancel', 'clear', 'new', 'discard'].includes(word)) return true;
+    if (session.state === 'AWAITING_RETRY') return ['retry', 'try again'].includes(word) || tap === this.tapId(session, 'retry');
+    if (session.lastGeneratedMemeId) {
+      if (['approve', 'approved', 'publish'].includes(word)) return true;
+      const m = /^(pub|pl|no):(.+)$/.exec(tap);
+      if (m && m[2] === session.lastGeneratedMemeId) return true;
+    }
+    return false;
+  }
+
+  /**
+   * A draft untouched for a day: the next message starts fresh, and the person is told what was cleared. Without this a new
+   * screenshot sent days later was taken as the old draft's reaction picture (and started a meme with the old reference).
+   * A finished meme is never lost: it stays in My Memes, and Publish / its buttons still work on it.
+   */
+  private async clearIfStale(session: WhatsAppSessionDocument, from: string, message: any): Promise<void> {
+    const age = this.staleFor(session);
+    if (age === null || this.continuesStaleDraft(session, message)) return;
+    const what = (STATE_WORDS[session.state] || 'in progress').toLowerCase();
+    const kept = session.lastGeneratedMemeId ? ' The finished meme is still in *My Memes* in the studio.' : '';
+    this.logger.log(`WhatsApp chat ${from} was left in ${session.state} ${this.ago(age)}: starting fresh.`);
+    await this.resetSession(session);
+    await this.sendTextMessage(from, `🧹 You left a meme unfinished ${this.ago(age)} (${what}), so I cleared it and started fresh with this message.${kept}`);
+  }
+
   /** The way on after a failure or a restart (the session is AWAITING_RETRY): Retry / Start over, tappable. */
   private async offerRetry(session: WhatsAppSessionDocument, to: string, lead: string): Promise<void> {
     await this.ask(session, to, `${lead}\n\nSend *Retry* to try again, a new *punchline* to try it with that, or *Reset* to start over.`, [
@@ -1094,6 +1221,13 @@ export class WhatsAppService {
         }
       } else if (session.state === 'LIBRARY_FOLDERS' || session.state === 'LIBRARY_PICK') {
         session.state = (session.libraryBack as any) || 'AWAITING_REACTION';
+        session.libraryBack = null;
+        // the library was opened under a finished meme to change its reaction: a picture sent instead is that reaction
+        if (session.state === 'AWAITING_APPROVAL') caption = `reaction ${caption}`.trim();
+      } else if (WhatsAppService.SCHEDULE_STATES.includes(session.state)) {
+        // a picture while choosing a time changes the meme instead (as under the meme); the time is asked again later
+        session.state = 'AWAITING_APPROVAL';
+        session.pendingScheduleAt = null;
       }
 
       if (session.state === 'AWAITING_APPROVAL') {
@@ -1571,7 +1705,9 @@ export class WhatsAppService {
       `💬 ${clip(punchline, 260)}\n\n` +
       `📝 Caption ready for Instagram. Send *Caption: your text* to change it.\n` +
       (session.mode === 'manual' ? `Send *${session.manualSubjectFit === 'contain' ? 'Fill' : 'Fit'}* to change the cropping. ` : '') +
-      `Send a photo to replace an image.`;
+      `Send a photo to replace an image.` +
+      (this.reactions ? ` Send *Library* to try one of your saved reactions.` : '') +
+      (this.scheduler ? `\n⏰ Send *Schedule* (or *Schedule 7pm*) to post it later.` : '');
 
     // Send image preview to user: uploaded to WhatsApp itself, so it arrives even when the server's public address is not reachable
     const localFile: string | undefined = meme.outputPaths?.jpeg || meme.outputPaths?.png;
@@ -1644,11 +1780,25 @@ export class WhatsAppService {
     const cut = id.indexOf(':');
     const action = id.slice(0, cut);
     const memeId = id.slice(cut + 1);
-    const waiting = session.state === 'AWAITING_APPROVAL' || session.state === 'AWAITING_NEW_PUNCHLINE';
+    // still this meme's question while its library is open or the frame of its new reaction is being asked
+    const aside =
+      (WhatsAppService.LIBRARY_STATES.includes(session.state) && session.libraryBack === 'AWAITING_APPROVAL') ||
+      (session.state === 'AWAITING_FRAMING' && session.framingNext === 'swap') ||
+      WhatsAppService.SCHEDULE_STATES.includes(session.state);
+    const waiting = session.state === 'AWAITING_APPROVAL' || session.state === 'AWAITING_NEW_PUNCHLINE' || aside;
     if (!waiting || !session.lastGeneratedMemeId || session.lastGeneratedMemeId !== memeId) {
       await this.sendTextMessage(from, 'ℹ️ That button belongs to an older meme, so I ignored it. Send *Status* to see where we are.');
       if (session.state === 'AWAITING_APPROVAL') await this.sendReviewActions(session, from);
       return;
+    }
+    if (aside) {
+      // the side trip ends: the meme is acted on as it is
+      session.state = 'AWAITING_APPROVAL';
+      session.libraryBack = null;
+      session.libraryIds = [];
+      session.framingNext = null;
+      session.pendingScheduleAt = null;
+      await session.save();
     }
     if (action === 'pub') {
       await this.publishCurrent(session, from);
@@ -1681,6 +1831,218 @@ export class WhatsAppService {
       await session.save();
       await this.sendTextMessage(from, `⚠️ I could not change the punchline: ${err?.response?.message || err?.message || err}\nThe meme is as it was.`);
       await this.sendReviewActions(session, from);
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Schedule: the finished meme goes out later, through the studio's planner (which posts with every app closed, claims
+  // each post atomically so it never goes out twice, and retries a temporary failure). The chat only chooses the time.
+  // ---------------------------------------------------------------------------------------------
+
+  private static readonly SCHEDULE_STATES = ['SCHEDULE_TIME', 'SCHEDULE_CONFIRM'];
+  /** Where "Scheduled" and "Cancel 2" are commands (in the other states typed text is an answer: a punchline, a label...). */
+  private static readonly PLAN_LIST_STATES = ['IDLE', 'AWAITING_APPROVAL'];
+
+  /** The zone of typed and shown times (WHATSAPP_TIMEZONE). */
+  private get timeZone(): string {
+    return getConfig().whatsapp.timezone || 'Asia/Kolkata';
+  }
+
+  /** "Schedule" under a finished meme: with a time, straight to the confirmation; without one, the question. */
+  private async startSchedule(session: WhatsAppSessionDocument, from: string, when: string): Promise<void> {
+    if (!this.scheduler) {
+      await this.sendTextMessage(from, '⚠️ Planning posts is not available on this server. Tap *Publish* to post now, or plan it in the studio.');
+      return;
+    }
+    if (when) await this.answerScheduleTime(session, from, when);
+    else await this.askScheduleTime(session, from);
+  }
+
+  /** "When should it go out?", with the next best posting moments (learned from past posts) as tap choices. */
+  private async askScheduleTime(session: WhatsAppSessionDocument, from: string, lead = ''): Promise<void> {
+    session.state = 'SCHEDULE_TIME';
+    session.pendingScheduleAt = null;
+    await session.save();
+    const tz = this.timeZone;
+    const now = new Date();
+    let slots: Date[] = [];
+    let fromOwnPosts = false;
+    if (this.insights) {
+      try {
+        const best = await this.insights.bestTimes(tz, 3);
+        slots = best.slots.map(s => new Date(s.at)).filter(d => d.getTime() > now.getTime() + 2 * 60_000);
+        fromOwnPosts = best.basis === 'your posts';
+      } catch (err: any) {
+        this.logger.warn(`Could not suggest posting times: ${err?.message || err}`);
+      }
+    }
+    const body =
+      `${lead}⏰ *When should it go out?*\n\n` +
+      `Type a time, for example ${TIME_EXAMPLES}` +
+      (slots.length ? (fromOwnPosts ? ', or tap one of the times your posts did best.' : ', or tap a suggested time.') : '.') +
+      `\n*Cancel* goes back to the meme.`;
+    await this.ask(session, from, body, slots.slice(0, 3).map(d => ({ word: d.toISOString(), title: shortWhen(d, tz, now) })));
+  }
+
+  /** What is typed (or tapped) while a time is being chosen or confirmed. */
+  private async handleScheduleText(session: WhatsAppSessionDocument, from: string, text: string, lower: string): Promise<void> {
+    if (['cancel', 'back', 'no', 'stop', 'never mind', 'nevermind', "don't", 'dont'].includes(lower)) {
+      await this.leaveSchedule(session, from, '👍 Not scheduled. The meme is as it was.');
+      return;
+    }
+    // the words that publish still publish (now), never a casual word
+    if (['approve', 'approved', 'publish'].includes(lower)) {
+      session.state = 'AWAITING_APPROVAL';
+      session.pendingScheduleAt = null;
+      await session.save();
+      await this.publishCurrent(session, from);
+      return;
+    }
+    if (session.state === 'SCHEDULE_CONFIRM') {
+      // the button carries the time it showed: a tap on an older confirmation never schedules a different time
+      const tapped = /^confirm (\S+)$/.exec(text.trim());
+      if (tapped) {
+        const pending = session.pendingScheduleAt ? new Date(session.pendingScheduleAt).toISOString() : '';
+        if (tapped[1] !== pending) {
+          await this.sendTextMessage(from, 'ℹ️ That button was for an earlier time, so I did not schedule anything.');
+          await this.askScheduleTime(session, from);
+          return;
+        }
+        await this.confirmSchedule(session, from);
+        return;
+      }
+      // the person was just asked "post it then?": a plain yes is a clear answer here
+      if (['yes', 'y', 'yes please', 'confirm', 'schedule', 'schedule it', 'ok', 'okay', 'sure', '✅'].includes(lower)) {
+        await this.confirmSchedule(session, from);
+        return;
+      }
+      if (['change', 'other time', 'another time', 'different time', 'edit'].includes(lower)) {
+        await this.askScheduleTime(session, from);
+        return;
+      }
+      // anything else is read as a new time
+    }
+    await this.answerScheduleTime(session, from, text);
+  }
+
+  /** A typed time: understood, it is shown back in words to confirm; not understood, the reason and examples. */
+  private async answerScheduleTime(session: WhatsAppSessionDocument, from: string, text: string): Promise<void> {
+    const tz = this.timeZone;
+    const now = new Date();
+    const r = parseScheduleTime(text, tz, now);
+    if ('error' in r) {
+      if (session.state !== 'SCHEDULE_TIME') {
+        session.state = 'SCHEDULE_TIME';
+        session.pendingScheduleAt = null;
+        await session.save();
+      }
+      await this.sendTextMessage(from, `🤔 ${r.error}\n\n*Cancel* goes back to the meme.`);
+      return;
+    }
+    session.state = 'SCHEDULE_CONFIRM';
+    session.pendingScheduleAt = r.at;
+    await session.save();
+    const caption = String(session.lastGeneratedCaption || '').replace(/\s+/g, ' ').trim();
+    await this.ask(
+      session,
+      from,
+      `📅 Post this meme to Instagram *${describeWhen(r.at, tz, now)}* (${untilText(r.at, now)})?\n\n` +
+        (caption ? `📝 ${caption.length > 160 ? `${caption.slice(0, 159)}…` : caption}\n\n` : '') +
+        `The server posts it then, even with every app closed. Tap *Schedule* (or send *Yes*) to confirm, *Other time*, or *Cancel*.`,
+      [
+        { word: `confirm ${r.at.toISOString()}`, title: '✅ Schedule' },
+        { word: 'change', title: '🕒 Other time' },
+        { word: 'cancel', title: '↩️ Back' }
+      ]
+    );
+  }
+
+  /** Hands the meme to the planner at the confirmed time; the chat is then free for the next meme. */
+  private async confirmSchedule(session: WhatsAppSessionDocument, from: string): Promise<void> {
+    const at = session.pendingScheduleAt ? new Date(session.pendingScheduleAt) : null;
+    const memeId = session.lastGeneratedMemeId;
+    if (!at || !memeId || !this.scheduler) {
+      await this.askScheduleTime(session, from);
+      return;
+    }
+    const tz = this.timeZone;
+    const now = new Date();
+    if (at.getTime() < now.getTime() + 60_000) {
+      await this.askScheduleTime(session, from, `⌛ ${describeWhen(at, tz, now)} has passed while we were talking.\n\n`);
+      return;
+    }
+    try {
+      const input = validateScheduleCreate(
+        { memeId, caption: session.lastGeneratedCaption || buildCaption({ punchline: session.punchline || '' }), scheduledFor: at.toISOString(), kind: 'image' },
+        now
+      );
+      const { post, warnings } = await this.scheduler.create(input);
+      await this.resetSession(session);
+      await this.sendTextMessage(
+        from,
+        `✅ *Scheduled for ${describeWhen(new Date(post.scheduledFor), tz, now)}.*\n` +
+          `The server posts it then, even with every app closed.\n\n` +
+          `Send *Scheduled* to see or cancel planned posts, or a new *reference meme* to make the next one.` +
+          (warnings.length ? `\n\n⚠️ ${warnings.join('\n⚠️ ')}` : '')
+      );
+      this.logger.log(`WhatsApp ${from} scheduled meme ${memeId} for ${post.scheduledFor} (post ${post.postId})`);
+    } catch (err: any) {
+      this.logger.warn(`Could not schedule meme ${memeId} from WhatsApp: ${err?.message || err}`);
+      await this.leaveSchedule(session, from, `⚠️ I could not schedule it: ${this.clipError(err)}`);
+    }
+  }
+
+  /** Back to the meme waiting for approval, with its buttons. */
+  private async leaveSchedule(session: WhatsAppSessionDocument, from: string, text: string): Promise<void> {
+    session.state = 'AWAITING_APPROVAL';
+    session.pendingScheduleAt = null;
+    await session.save();
+    await this.sendTextMessage(from, text);
+    await this.sendReviewActions(session, from);
+  }
+
+  /** "Scheduled": the planned posts (soonest first), numbered so "Cancel 2" can name one. */
+  private async listPlannedPosts(session: WhatsAppSessionDocument, from: string): Promise<void> {
+    if (!this.scheduler) {
+      await this.sendTextMessage(from, '⚠️ Planning posts is not available on this server.');
+      return;
+    }
+    const tz = this.timeZone;
+    const now = new Date();
+    const { items } = await this.scheduler.list({ status: ['scheduled', 'publishing', 'failed'], limit: 10 });
+    session.scheduleIds = items.map((p: ScheduledPostView) => p.postId);
+    await session.save();
+    if (!items.length) {
+      await this.sendTextMessage(from, '📅 Nothing is planned. Under a finished meme, send *Schedule* to post it later.');
+      return;
+    }
+    const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+    const lines = items.map((p: ScheduledPostView, i: number) => {
+      const what = clip(String(p.meme?.punchline || p.meme?.headline || p.caption || 'meme').replace(/\s+/g, ' ').trim(), 60);
+      const when = describeWhen(new Date(p.scheduledFor), tz, now);
+      const note =
+        p.status === 'publishing' ? ' _(being posted now)_' : p.status === 'failed' ? `\n    ⚠️ Not posted: ${clip(p.lastError || 'failed', 120)}` : '';
+      return `${i + 1}. *${when}* — “${what}”${note}`;
+    });
+    await this.sendTextMessage(
+      from,
+      `📅 *Planned posts*\n\n${lines.join('\n')}\n\n` +
+        `Reply *Cancel ${Math.min(2, items.length)}* to cancel one. To change a time or caption, open the planner in the studio.`
+    );
+  }
+
+  /** "Cancel 2": cancels the second post of the last list (it stays in the planner as cancelled). */
+  private async cancelPlannedPost(session: WhatsAppSessionDocument, from: string, n: number): Promise<void> {
+    const postId = session.scheduleIds?.[n - 1];
+    if (!postId || !this.scheduler) {
+      await this.sendTextMessage(from, `There is no post ${n} in the last list. Send *Scheduled* to see them again.`);
+      return;
+    }
+    try {
+      await this.scheduler.cancel(postId);
+      await this.sendTextMessage(from, `🗑️ Cancelled planned post ${n}. It will not be posted. (It stays in the studio's planner, where it can be given a new time.)`);
+    } catch (err: any) {
+      await this.sendTextMessage(from, `⚠️ ${this.clipError(err)}`);
     }
   }
 
@@ -2118,7 +2480,8 @@ export class WhatsAppService {
       await this.sendTextMessage(from, '🗂️ Send the *reference meme* screenshot first. After that, send *Library* to pick one of your saved reaction pictures.');
       return true;
     }
-    if (!WhatsAppService.REACTION_STATES.includes(session.state)) return false;
+    // while a reaction picture is wanted, or under a finished meme (to try a saved reaction on it)
+    if (!WhatsAppService.REACTION_STATES.includes(session.state) && session.state !== 'AWAITING_APPROVAL') return false;
     await this.openLibrary(session, from, m[1]);
     return true;
   }
@@ -2152,6 +2515,12 @@ export class WhatsAppService {
     session.state = (session.libraryBack as any) || 'AWAITING_REACTION';
     session.libraryBack = null;
     await session.save();
+    if (session.state === 'AWAITING_APPROVAL') {
+      // opened under a finished meme: nothing was changed
+      await this.sendTextMessage(from, '👍 Back to your meme, unchanged.');
+      await this.sendReviewActions(session, from);
+      return;
+    }
     await this.sendTextMessage(from, '👍 Back to your meme. Send the *reaction image*' + (session.state.endsWith('PUNCHLINE') ? ' again, or the *punchline* text.' : '.') + (await this.libraryHint()));
   }
 
@@ -2260,7 +2629,12 @@ export class WhatsAppService {
     session.libraryIds = [];
     await session.save();
     await this.sendTextMessage(from, `✅ Using your *${file.category || 'library'}* picture.`);
-    await this.afterReaction(session, from, this.isManualState(session) ? 'manual' : 'viral', { updated: back.endsWith('PUNCHLINE') });
+    // Under a finished meme the picture replaces its reaction: a viral meme swaps only that panel, a manual one is made again
+    const kind: ReactionNext =
+      back === 'AWAITING_APPROVAL'
+        ? session.mode === 'manual' ? 'manual' : session.lastGeneratedMemeId ? 'swap' : 'viral'
+        : this.isManualState(session) ? 'manual' : 'viral';
+    await this.afterReaction(session, from, kind, { updated: back.endsWith('PUNCHLINE') });
   }
 
   /**
@@ -2384,7 +2758,7 @@ export class WhatsAppService {
       const updated: any = await this.memeEngine.applyReactionFile(
         memeId,
         { filePath: session.reactionImagePath, mimeType: session.reactionMimeType || 'image/jpeg' },
-        { framing: session.reactionFraming || undefined }
+        { framing: session.reactionFraming || undefined, label: session.reactionLibraryId ? 'one from your reaction library' : undefined }
       );
       this.noteLibraryUse(session);
       await this.deliverMeme(session, from, updated, String(updated?.content?.punchline ?? session.punchline ?? ''), { keepCaption: true });
@@ -2505,6 +2879,9 @@ export class WhatsAppService {
     return false;
   }
 
+  /** Chats whose example meme is being analysed right now (in memory: after a restart, LAYOUT_ANALYZING means "lost"). */
+  private readonly layoutJobs = new Set<string>();
+
   /** The example meme for a new layout: analyse the structure, save it, ask for a name. */
   private async handleLayoutExample(
     session: WhatsAppSessionDocument,
@@ -2512,6 +2889,7 @@ export class WhatsAppService {
     downloaded: { filePath: string; mimeType: string },
     caption: string
   ): Promise<void> {
+    this.layoutJobs.add(from);
     session.state = 'LAYOUT_ANALYZING';
     await session.save();
     await this.sendTextMessage(from, '🔎 *Analysing the layout of your example...* about 30-60 seconds.');
@@ -2542,6 +2920,7 @@ export class WhatsAppService {
       await this.sendTextMessage(from, `❌ I could not learn a layout from that picture: ${err?.message || 'analysis failed'}\nSend another example, or *Reset*.`);
       session.state = 'LAYOUT_EXAMPLE';
     } finally {
+      this.layoutJobs.delete(from);
       await session.save();
       // The preview (if any) was copied; the downloaded example is not needed any more
       fs.promises.rm(downloaded.filePath, { force: true }).catch(() => undefined);
@@ -2694,6 +3073,7 @@ export class WhatsAppService {
     session.lastGeneratedMemeId = null;
     session.lastGeneratedImageUrl = null;
     session.lastGeneratedCaption = null;
+    session.pendingScheduleAt = null; // (the last "Scheduled" list stays: "Cancel 2" still means the post shown as 2)
     await session.save();
   }
 }

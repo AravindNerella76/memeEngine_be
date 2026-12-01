@@ -90,7 +90,11 @@ function build(opts: { library?: boolean; listWorks?: boolean; pictureFor?: Reco
     adapt: async (input: any) => { adaptCalls.push(input); return { meme: { memeId: 'v1', outputUrls: { jpeg: '/output/v1.jpeg' }, content: {} } }; }
   };
   let engineInput: any = null;
-  const engine: any = { generateMeme: async (i: any) => { engineInput = i; return { memeId: 'm1', outputUrls: { jpeg: '/output/m1.jpeg' }, content: i.content }; } };
+  const swaps: Array<{ id: string; file: any; opts: any }> = [];
+  const engine: any = {
+    generateMeme: async (i: any) => { engineInput = i; return { memeId: 'm1', outputUrls: { jpeg: '/output/m1.jpeg' }, content: i.content }; },
+    applyReactionFile: async (id: string, file: any, opts: any) => (swaps.push({ id, file, opts }), { memeId: id, outputUrls: { jpeg: '/output/v1.jpeg' }, content: { punchline: 'Line' } })
+  };
   const selection: any = { stageUpload: async () => ({ token: 't' }), discard: () => {} };
 
   const library: any = opts.library === false ? undefined : {
@@ -130,7 +134,7 @@ function build(opts: { library?: boolean; listWorks?: boolean; pictureFor?: Reco
   const image = (caption = '') => svc.handleUserMessage(PHONE, { type: 'image', image: { id: '123', caption } });
   const tap = (id: string) => svc.handleUserMessage(PHONE, { type: 'interactive', interactive: { type: 'list_reply', list_reply: { id, title: 'x' } } });
   return {
-    svc, sent, images, lists, used, adaptCalls, text, image, tap,
+    svc, sent, images, lists, used, adaptCalls, swaps, text, image, tap,
     nextPictures(...p: string[]) { received.push(...p); },
     get doc() { return doc; },
     get engineInput() { return engineInput; },
@@ -416,5 +420,69 @@ describe('WhatsApp: the "which frame?" question', () => {
     await t.text('reset');
     assert.equal(t.doc.reactionFraming, null);
     assert.equal(t.doc.reactionLibraryId, null);
+  });
+
+  describe('under a finished meme', () => {
+    /** A viral meme waiting for approval. */
+    async function reviewing(opts: any = {}) {
+      const t = build(opts);
+      await t.text('status'); // makes the session
+      Object.assign(t.doc, { state: 'AWAITING_APPROVAL', mode: 'viral', lastGeneratedMemeId: 'v1', punchline: 'Line', lastGeneratedCaption: 'Own caption', referenceImagePath: SINGLE, reactionImagePath: SINGLE });
+      return t;
+    }
+
+    it('Library swaps a saved reaction into the meme: only its reaction panel, not a new run', async () => {
+      const t = await reviewing();
+      await t.text('library');
+      assert.equal(t.doc.state, 'LIBRARY_FOLDERS');
+      assert.equal(t.doc.libraryBack, 'AWAITING_APPROVAL');
+      await t.text('1'); // Shocking
+      await t.text('2'); // Brahmi mouth open (a single picture)
+      assert.equal(t.swaps.length, 1);
+      assert.equal(t.swaps[0].id, 'v1');
+      assert.equal(t.swaps[0].file.filePath, SINGLE);
+      assert.match(t.swaps[0].opts.label, /reaction library/);
+      assert.equal(t.adaptCalls.length, 0, 'no new pipeline run');
+      assert.equal(t.doc.state, 'AWAITING_APPROVAL');
+      assert.equal(t.doc.lastGeneratedCaption, 'Own caption', 'an own caption survives');
+      assert.deepEqual(t.used, ['a2'], 'the library counts the use');
+    });
+
+    it('a stacked library picture asks its frame first, then swaps with that frame', async () => {
+      const t = await reviewing({ pictureFor: { a1: STACK } });
+      await t.text('library'); await t.text('1'); await t.text('1');
+      assert.equal(t.doc.state, 'AWAITING_FRAMING');
+      assert.equal(t.doc.framingNext, 'swap');
+      assert.equal(t.swaps.length, 0, 'nothing changes before the answer');
+      await t.text('2'); // the first frame only
+      assert.equal(t.swaps.length, 1);
+      assert.deepEqual(t.swaps[0].opts.framing, { frame: 0 });
+      assert.equal(t.doc.state, 'AWAITING_APPROVAL');
+    });
+
+    it('Close returns to the meme unchanged; the meme\'s buttons still work while the library is open', async () => {
+      const t = await reviewing();
+      await t.text('library');
+      await t.text('close');
+      assert.equal(t.doc.state, 'AWAITING_APPROVAL');
+      assert.ok(t.sent.some(m => /unchanged/.test(m)));
+      assert.equal(t.swaps.length, 0);
+
+      await t.text('library');
+      await t.text('1');
+      assert.equal(t.doc.state, 'LIBRARY_PICK');
+      await t.tap('pl:v1'); // Change punchline, tapped under the meme
+      assert.equal(t.doc.state, 'AWAITING_NEW_PUNCHLINE');
+      assert.equal(t.doc.libraryBack, null);
+    });
+
+    it('a picture sent while browsing is taken as the new reaction (not a subject picture)', async () => {
+      const t = await reviewing();
+      await t.text('library');
+      t.nextPictures(SINGLE);
+      await t.image('');
+      assert.equal(t.swaps.length, 1, 'the reaction was swapped');
+      assert.equal(t.doc.state, 'AWAITING_APPROVAL');
+    });
   });
 });
