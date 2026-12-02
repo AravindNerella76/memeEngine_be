@@ -111,3 +111,26 @@ describe('brand logo', () => {
     assert.equal(errs.length, 1);
   });
 });
+
+describe('credit line of a quote', () => {
+  const r = new CanvasRendererService();
+  const on = defaultSettings().canvas.credit;
+  it('takes a last "~" or "-" line, or the words after " ~ ", apart from the quote', () => {
+    assert.deepEqual(r.splitCredit('LOUDER SCREAM\n\n~ BEN STOKES ON M.S DHONI', on), { body: 'LOUDER SCREAM', credit: '~ BEN STOKES ON M.S DHONI' });
+    assert.deepEqual(r.splitCredit('GAVE UP HIS FEE\n- PRODUCER ANIL', on), { body: 'GAVE UP HIS FEE', credit: '- PRODUCER ANIL' });
+    assert.deepEqual(r.splitCredit('LOUDER SCREAM ~ BEN STOKES', on), { body: 'LOUDER SCREAM', credit: '~ BEN STOKES' });
+  });
+  it('leaves a quote whole without a credit, or when the styling is off', () => {
+    assert.equal(r.splitCredit('JUST A QUOTE - WITH A DASH', on).credit, null);
+    assert.equal(r.splitCredit('~ ONLY A CREDIT', on).credit, null);
+    assert.equal(r.splitCredit('QUOTE\n~ NAME', { ...on, enabled: false }).credit, null);
+  });
+  it('older memes keep their credit inside the quote', async () => {
+    const { resolveRenderStyle, styleSnapshotFromSettings } = await import('../design/render-style');
+    const snap = styleSnapshotFromSettings(defaultSettings());
+    assert.equal(snap.rev, 5);
+    assert.equal(resolveRenderStyle({ style: snap } as any).credit?.align, 'right');
+    const old = { ...snap, rev: 4, canvas: { ...snap.canvas, credit: undefined } } as any;
+    assert.equal(resolveRenderStyle({ style: old } as any).credit, null);
+  });
+});

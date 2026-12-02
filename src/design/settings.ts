@@ -95,6 +95,21 @@ export interface CanvasSettings {
    * pictures, just above the text there, as the page has always placed it by hand. `size` = diameter / meme width.
    */
   watermark: WatermarkSettings;
+  /**
+   * The credit line of a statement ("~ BEN STOKES ON M.S DHONI", or "- NAME" on its own last line): drawn apart from
+   * the quote, the way the pages set it (smaller, to one side, in the highlight colour, with a little air above).
+   */
+  credit: CreditSettings;
+}
+
+export interface CreditSettings {
+  enabled: boolean;
+  /** Its size as a share of the quote's size. */
+  size: number;
+  align: 'left' | 'center' | 'right';
+  color: 'highlight' | 'text';
+  /** Extra space above it (px at 1080 wide). */
+  gap: number;
 }
 
 export type WatermarkPosition = 'auto' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
@@ -249,7 +264,9 @@ export function defaultSettings(env?: AppConfig): AppSettings {
       sectionGap: 0,
       cornerRadius: 0,
       minSlotSize: 140,
-      watermark: { enabled: true, position: 'auto', size: 0.14, opacity: 1 }
+      watermark: { enabled: true, position: 'auto', size: 0.14, opacity: 1 },
+      // matched to the pages' own memes (2026-12-03): 60% size, right-aligned, yellow
+      credit: { enabled: true, size: 0.6, align: 'right', color: 'highlight', gap: 18 }
     },
     imageProcessing: {
       subjectFit: 'cover',
@@ -369,6 +386,13 @@ export const SETTINGS_SCHEMA: { [K in SettingsSection]: Spec } & { name: Spec } 
       position: oneOf('auto', 'top-left', 'top-right', 'bottom-left', 'bottom-right'),
       size: num(0.06, 0.3, 0.01),
       opacity: num(0.2, 1, 0.05)
+    },
+    credit: {
+      enabled: bool,
+      size: num(0.4, 1, 0.05),
+      align: oneOf('left', 'center', 'right'),
+      color: oneOf('highlight', 'text'),
+      gap: num(0, 80, 1, 'px')
     }
   },
   imageProcessing: {

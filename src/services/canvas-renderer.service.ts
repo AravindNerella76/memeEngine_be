@@ -13,7 +13,7 @@ import { ComputedMemeLayout } from './layout-engine.service';
 import { analyzeReactionImage, drawReactionPlan, drawSoftBackground, planReactionPanel } from './reaction-framing';
 import { EMOJI_FONT, ENGLISH_FONTS, FONT_FILES, TELUGU_FONTS } from '../design/fonts';
 import { ElementStyle, RenderStyle, resolveRenderStyle } from '../design/render-style';
-import type { WatermarkSettings } from '../design/settings';
+import type { CreditSettings, WatermarkSettings } from '../design/settings';
 import { emphasisRuns } from '../design/emphasis';
 import { trimImageBorders } from './border-trim';
 
@@ -459,6 +459,42 @@ export class CanvasRendererService implements OnModuleInit {
   }
 
   /**
+   * A statement's credit, to be drawn apart: its last line when that starts with "~" or "-" ("~ BEN STOKES ON M.S
+   * DHONI"), or the end after a " ~ " typed on the same line. Without credit styling, or without words before it, the
+   * statement stays whole.
+   */
+  splitCredit(text: string, credit: CreditSettings | null): { body: string; credit: string | null } {
+    if (!credit?.enabled) return { body: text, credit: null };
+    const lines = text.replace(/\s+$/, '').split('\n');
+    const last = lines[lines.length - 1].trim();
+    if (lines.length > 1 && /^[~\-–—]\s*\S/.test(last)) {
+      const body = lines.slice(0, -1).join('\n').trim();
+      if (body) return { body, credit: last };
+    }
+    const at = text.lastIndexOf(' ~ ');
+    if (at > 0 && text.length - at <= 70 && !text.slice(at + 3).includes('\n')) {
+      const body = text.slice(0, at).trim();
+      if (body) return { body, credit: text.slice(at + 1).trim() };
+    }
+    return { body: text, credit: null };
+  }
+
+  /** Room kept under the quote for its credit (from the quote's starting size, so it is never too little). */
+  private creditReserve(credit: CreditSettings, baseSize: number): number {
+    return Math.round(baseSize * credit.size * 1.2) + credit.gap;
+  }
+
+  /** Where the credit goes: under the quote after its gap, at its share of the quote's size, on one line. */
+  private planCredit(ctx: SKRSContext2D, text: string, quoteBottom: number, area: BoundingBox, el: ElementStyle, credit: CreditSettings, quoteSize: number) {
+    const size = Math.max(12, Math.round(quoteSize * credit.size));
+    const cel: ElementStyle = { ...el, align: credit.align, position: 'top' };
+    const box = { x: area.x, y: Math.round(quoteBottom + credit.gap), width: area.width, height: Math.round(size * 1.2) };
+    const fit = this.fitText(ctx, text, box, cel, size, Math.min(12, size), 1.15) || this.fitText(ctx, text, box, cel, size, Math.min(12, size), 1.15, true);
+    if (!fit) return null;
+    return { fit, box, el: cel, yellow: credit.color === 'highlight', bottom: box.y + fit.lines.length * fit.lineH };
+  }
+
+  /**
    * Draws fitted lines. Without `emphasis` a whole line is yellow or white (`highlightLine`). With it (the yellow phrases
    * of `text`) a line is drawn in coloured runs, so the colour can change mid-line; a line `wholeLine` picks (an
    * attribution) stays all yellow.
@@ -776,22 +812,28 @@ export class CanvasRendererService implements OnModuleInit {
       const pad = layout.statementOverlayBox.y - band.y;
       let box = { ...layout.statementOverlayBox };
       const base = this.startSize(specs, 'statement', el);
-      let fit = this.fitText(ctx, stmtText, box, el, base);
+      const { body, credit } = this.splitCredit(stmtText, style.credit);
+      const reserve = credit && style.credit ? this.creditReserve(style.credit, base) : 0;
+      const bodyBox = (b: BoundingBox) => (reserve ? { ...b, height: b.height - reserve } : b);
+      let fit = this.fitText(ctx, body, bodyBox(box), el, base);
       const maxH = Math.round(band.height * 1.8);
       while (!fit && box.height + 2 * pad < maxH) {
         const newH = Math.min(maxH - 2 * pad, box.height + 50);
         box = { ...box, y: box.y - (newH - box.height), height: newH };
-        fit = this.fitText(ctx, stmtText, box, el, base);
+        fit = this.fitText(ctx, body, bodyBox(box), el, base);
       }
       if (!fit) throw new TextFitError('statement', 'The statement text is too long for its band.');
       textFit.statement = { size: fit.size, lines: fit.lines.length };
       ctx.fillStyle = style.canvas.headerBackground;
       ctx.fillRect(band.x, box.y - pad, band.width, band.y + band.height - (box.y - pad));
-      this.drawFitted(ctx, fit, box, el, (idx, line) => line.startsWith('-') || line.startsWith('~') || this.patternLine(el, idx), {
-        text: stmtText,
+      const bb = bodyBox(box);
+      this.drawFitted(ctx, fit, bb, el, (idx, line) => line.startsWith('-') || line.startsWith('~') || this.patternLine(el, idx), {
+        text: body,
         phrases: content.emphasis?.statement,
         wholeLine: line => line.startsWith('-') || line.startsWith('~')
       });
+      const cr = credit && style.credit ? this.planCredit(ctx, credit, this.blockBounds(fit, bb, el).bottom, box, el, style.credit, fit.size) : null;
+      if (cr) this.drawFitted(ctx, cr.fit, cr.box, cr.el, () => cr.yellow);
     }
 
     // 4. Statement / quote overlay (grows upward within the subject section if needed)
@@ -800,22 +842,33 @@ export class CanvasRendererService implements OnModuleInit {
       const el = E.statement;
       let box = { ...layout.statementOverlayBox };
       const base = this.startSize(specs, 'statement', el);
-      let fit = this.fitText(ctx, stmtText, box, el, base);
+      const { body, credit } = this.splitCredit(stmtText, style.credit);
+      const reserve = credit && style.credit ? this.creditReserve(style.credit, base) : 0;
+      const bodyBox = (b: BoundingBox) => (reserve ? { ...b, height: b.height - reserve } : b);
+      // rev 5: the size from Settings is kept while the area grows up; only a text too long even then is made smaller
+      const keepSize = style.rev >= 5;
+      const tryFit = (b: BoundingBox) => this.fitText(ctx, body, bodyBox(b), el, base, keepSize ? Math.max(el.minSize, Math.round(base)) : undefined);
+      let fit = tryFit(box);
       const maxH = Math.round(layout.subjectSectionBox.height * 0.7);
       while (!fit && box.height < maxH) {
         const newH = Math.min(maxH, box.height + 60);
         box = { ...box, y: box.y - (newH - box.height), height: newH };
-        fit = this.fitText(ctx, stmtText, box, el, base);
+        fit = tryFit(box);
       }
+      if (!fit && keepSize) fit = this.fitText(ctx, body, bodyBox(box), el, base);
       if (!fit) throw new TextFitError('statement', 'The statement text is too long for the image area.');
       textFit.statement = { size: fit.size, lines: fit.lines.length };
-      sectionTextTop = this.blockBounds(fit, box, el).top;
-      this.drawShade(ctx, layout.subjectSectionBox, this.blockBounds(fit, box, el), el.shadeAlpha);
-      this.drawFitted(ctx, fit, box, el, (idx, line) => line.startsWith('-') || line.includes('PRODUCER') || this.patternLine(el, idx), {
-        text: stmtText,
+      const bb = bodyBox(box);
+      const bounds = this.blockBounds(fit, bb, el);
+      const cr = credit && style.credit ? this.planCredit(ctx, credit, bounds.bottom, box, el, style.credit, fit.size) : null;
+      sectionTextTop = bounds.top;
+      this.drawShade(ctx, layout.subjectSectionBox, { top: bounds.top, bottom: cr ? cr.bottom : bounds.bottom }, el.shadeAlpha);
+      this.drawFitted(ctx, fit, bb, el, (idx, line) => line.startsWith('-') || line.includes('PRODUCER') || this.patternLine(el, idx), {
+        text: body,
         phrases: content.emphasis?.statement,
         wholeLine: line => line.startsWith('-') || line.includes('PRODUCER')
       });
+      if (cr) this.drawFitted(ctx, cr.fit, cr.box, cr.el, () => cr.yellow);
     }
 
     // 5. Bullet points: one size for all bullets, each bullet may wrap

@@ -11,7 +11,7 @@
  */
 import type { DesignSpecifications } from '../types/meme.types';
 import { ENGLISH_FONTS, TELUGU_FONTS } from './fonts';
-import { AppSettings, CANVAS_SIZES, CanvasSettings, hexToRgba, ImageProcessingSettings, parseCssColor, RoleEffects, RoleTypography, TEXT_ROLES, TextRoleId, WatermarkSettings } from './settings';
+import { AppSettings, CANVAS_SIZES, CanvasSettings, hexToRgba, ImageProcessingSettings, parseCssColor, RoleEffects, RoleTypography, TEXT_ROLES, TextRoleId, WatermarkSettings, CreditSettings } from './settings';
 
 export interface StyleKnobs {
   fontFamily: string;
@@ -37,7 +37,8 @@ export interface StyleSnapshot {
    * Text rules in force when the snapshot was taken. 2 (2026-11-24): a number stays on the line of the word after it
    * ("4 TRILLION", never "OVER 4" / "TRILLION"). 3 (2026-11-24): a picture counts as a text card (shown whole) only
    * when most of it is its background colour. 4 (2026-11-29): two pictures side by side leave room for two big caption
-   * lines, like the pages' own. Missing on older snapshots, which keep everything as it was.
+   * lines, like the pages' own. 5 (2026-12-03): a statement over the pictures keeps the size set in Settings and its
+   * area grows up (to its limit) before the text is made smaller. Missing on older snapshots, which keep everything as it was.
    */
   rev?: number;
   roles: Record<TextRoleId, { typography: RoleTypography; effects: RoleEffects }>;
@@ -72,7 +73,7 @@ export function styleSnapshotFromSettings(s: AppSettings): StyleSnapshot {
   const ip = s.imageProcessing;
   return {
     version: 2,
-    rev: 4,
+    rev: 5,
     roles: Object.fromEntries(TEXT_ROLES.map(r => [r, { typography: clone(s.typography.roles[r]), effects: clone(s.effects.roles[r]) }])) as StyleSnapshot['roles'],
     canvas: clone(s.canvas),
     image: {
@@ -168,6 +169,8 @@ export interface RenderStyle {
   image: { subjectFit: 'cover' | 'contain'; reactionFit: 'cover' | 'contain'; portraitAnchorY: number; landscapeAnchorY: number; reactionAnchorY: number; useFocalPoint: boolean; jpegQuality: number | null; trimBorders: boolean };
   /** The page's logo on the finished meme; null = none (older memes, or switched off). */
   watermark: WatermarkSettings | null;
+  /** A statement's credit line drawn apart; null = part of the statement (older memes, or switched off). */
+  credit: CreditSettings | null;
   /** Text and picture rules of the snapshot (see StyleSnapshot.rev); 0 for memes without one. */
   rev: number;
 }
@@ -219,6 +222,7 @@ export function legacyRenderStyle(specs: DesignSpecifications): RenderStyle {
     canvas: { background: '#000000', headerBackground: specs.headerBgColor || '#000000', cornerRadius: 0, outputScale: 1, punchlineMaxGrowRatio: 0.62, maxHeaderRatio: 0.2, punchlineSetupScale: 0.74 },
     image: { subjectFit: specs.subjectFit || 'cover', reactionFit: 'cover', portraitAnchorY: 0.28, landscapeAnchorY: 0.4, reactionAnchorY: 0.36, useFocalPoint: true, jpegQuality: null, trimBorders: false },
     watermark: null,
+    credit: null,
     rev: 0
   };
 }
@@ -315,6 +319,8 @@ function snapshotRenderStyle(specs: DesignSpecifications, snap: StyleSnapshot): 
       !c.watermark?.enabled || specs.watermarkPosition === 'none'
         ? null
         : { ...c.watermark, ...(specs.watermarkPosition ? { position: specs.watermarkPosition } : {}) },
+    // snapshots taken before credit styling existed keep the credit as part of the statement
+    credit: c.credit?.enabled ? { ...c.credit } : null,
     rev: snap.rev || 0
   };
 }
