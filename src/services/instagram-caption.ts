@@ -4,6 +4,7 @@
  * the same text for its editable box; keep the two in step).
  */
 import type { MemeContent } from '../types/meme.types';
+import { UNTITLED_TOPIC } from '../security/request-validation';
 
 export const FOLLOW_LINE = 'Follow @kanyaraasi_memes for more Telugu memes & comedy! 🎯';
 export const DEFAULT_HASHTAGS = ['#telugumemes', '#kanyaraasi_memes', '#telugucinema', '#memes', '#trending'];
@@ -19,7 +20,7 @@ export function buildCaption(content: Partial<MemeContent> | undefined | null, h
   const lines: string[] = [];
   if (punchline) lines.push(punchline);
   if (headline && headline !== punchline) lines.push(`\n${headline}`);
-  if (topic && topic !== headline && topic !== punchline) lines.push(`\n📌 ${topic}`);
+  if (topic && topic !== headline && topic !== punchline && topic !== UNTITLED_TOPIC) lines.push(`\n📌 ${topic}`);
   lines.push(`\n${FOLLOW_LINE}`);
 
   const body = lines.join('\n').trim();

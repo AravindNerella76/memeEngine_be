@@ -310,7 +310,11 @@ function snapshotRenderStyle(specs: DesignSpecifications, snap: StyleSnapshot): 
     },
     image: { ...snap.image, trimBorders: snap.image.trimBorders === true, ...(specs.subjectFit ? { subjectFit: specs.subjectFit } : {}) },
     // snapshots taken before the watermark existed have none: those memes stay exactly as they were made
-    watermark: c.watermark?.enabled ? { ...c.watermark } : null,
+    // a meme's own logo place (or 'none') wins over the snapshot's
+    watermark:
+      !c.watermark?.enabled || specs.watermarkPosition === 'none'
+        ? null
+        : { ...c.watermark, ...(specs.watermarkPosition ? { position: specs.watermarkPosition } : {}) },
     rev: snap.rev || 0
   };
 }

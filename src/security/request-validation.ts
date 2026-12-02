@@ -18,6 +18,9 @@ import { sanitizeDisplayName } from './path-guard';
 import { ReactionFraming, parseReactionFraming } from '../services/reaction-framing';
 import { PAGE_LAYOUTS } from '../design/page-layouts';
 
+/** The topic of a meme given no words at all. Never shown in its Instagram caption. */
+export const UNTITLED_TOPIC = 'Untitled meme';
+
 const PAGE_LAYOUT_IDS = PAGE_LAYOUTS.map(p => p.id);
 const FORMAT_ID_RE = /^[0-9a-f-]{36}$/i;
 
@@ -125,7 +128,8 @@ export function validateContent(raw: unknown, e: Errors, requirePunchline = fals
 
   return defined({
     // topic is stored metadata (never rendered); default it so a headline-only request does not fail the DB schema
-    topic: (topic && topic.trim()) || headline || statement || 'Untitled meme',
+    // (every text is optional for a meme made by hand: a pictures-only meme is filed as "Untitled meme")
+    topic: (topic && topic.trim()) || headline || statement || (punchline && punchline.trim().slice(0, 300)) || UNTITLED_TOPIC,
     headline,
     subHeadline: str(o, 'subHeadline', 300, e, { label: 'content.subHeadline' }),
     statement,
@@ -164,6 +168,7 @@ export function validateDesign(raw: unknown, e: Errors): Partial<DesignSpecifica
     fontSizeScale: num(raw, 'fontSizeScale', 0.5, 1.6, e),
     textAlignment: oneOf(raw, 'textAlignment', ALIGNMENTS, e) as DesignSpecifications['textAlignment'] | undefined,
     subjectFit: oneOf(raw, 'subjectFit', ['cover', 'contain'], e) as 'cover' | 'contain' | undefined,
+    watermarkPosition: oneOf(raw, 'watermarkPosition', ['auto', 'top-left', 'top-right', 'bottom-left', 'bottom-right', 'none'], e) as DesignSpecifications['watermarkPosition'],
     customInstructions: str(raw, 'customInstructions', 500, e, { label: 'design.customInstructions' }),
     reactionFraming: (() => {
       try {

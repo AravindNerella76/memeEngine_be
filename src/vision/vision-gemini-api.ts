@@ -34,7 +34,7 @@ export interface GeminiModelSettings {
 export function geminiModelFor(s: GeminiModelSettings, purpose: VisionPurpose): { model: string; thinking: GeminiThinking } {
   if (purpose === 'reference_analysis') return { model: s.analysisModel, thinking: s.analysisThinking };
   // text-only judgements (what an instruction means, which reaction folder fits a punchline) use the instruction model
-  if (purpose === 'instruction_interpretation' || purpose === 'reaction_suggestion') return { model: s.instructionModel, thinking: s.instructionThinking };
+  if (purpose === 'instruction_interpretation' || purpose === 'reaction_suggestion' || purpose === 'text_emphasis') return { model: s.instructionModel, thinking: s.instructionThinking };
   return { model: s.verifyModel, thinking: s.verifyThinking };
 }
 

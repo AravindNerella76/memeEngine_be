@@ -48,6 +48,8 @@ import { getConfig } from '../config/app-config';
 import { sha256 } from '../discovery/image-fingerprint';
 import { buildRightsInfo, classifyLicense } from '../discovery/rights';
 import { ReactionLibraryService } from './reaction-library.service';
+import { VisionCliRunner, VisionOutputError } from '../vision/vision-cli.runner';
+import { acceptPhrases, buildEmphasisPrompt, Emphasis, EMPHASIS_ELEMENTS, EmphasisElement, parseStars, textsForEmphasis } from '../design/emphasis';
 
 /** A smaller JPEG data URL of a rendered meme (previews to choose from do not need full size). */
 async function shrinkJpeg(jpeg: Buffer, width: number): Promise<string> {
@@ -101,7 +103,9 @@ export class MemeEngineService implements OnModuleInit {
     @Optional() private readonly thumbnails?: ThumbnailService,
     @Optional() @InjectModel(MemeImage.name) private readonly memeImageModel?: Model<MemeImageDocument>,
     /** The owner's reaction pictures, for swapping a meme's reaction (absent in unit tests that do not need it). */
-    @Optional() private readonly reactionLibrary?: ReactionLibraryService
+    @Optional() private readonly reactionLibrary?: ReactionLibraryService,
+    /** The AI, for choosing the yellow words of a meme made by hand (absent in unit tests: the line pattern is kept). */
+    @Optional() private readonly runner?: VisionCliRunner
   ) {}
 
   onModuleInit() {
@@ -379,6 +383,7 @@ export class MemeEngineService implements OnModuleInit {
       customInstructions: d?.customInstructions,
       // preserve subjectFit (cover vs contain)
       ...(d?.subjectFit ? { subjectFit: d.subjectFit } : {}),
+      ...(d?.watermarkPosition ? { watermarkPosition: d.watermarkPosition } : {}),
       // how the owner framed the reaction image (kept through regeneration)
       ...(d?.reactionFraming ? { reactionFraming: d.reactionFraming } : {}),
       // the meme's own settings snapshot (kept through regeneration; older memes have none)
@@ -475,10 +480,56 @@ export class MemeEngineService implements OnModuleInit {
   }
 
   /**
+   * The yellow words of the headline and statement. Words the owner wrapped in *stars* are taken as they are (the stars
+   * leave the text). For a meme made by hand, a text with no stars is given to the AI, which picks the phrase(s) that
+   * carry it; if the AI is not set up, slow or wrong, the meme keeps its line pattern. Never fails the meme.
+   */
+  async withEmphasis(content: MemeContent, askAi: boolean): Promise<MemeContent> {
+    const out: MemeContent = { ...content };
+    const emphasis: Emphasis = { ...(content.emphasis || {}) };
+    for (const el of EMPHASIS_ELEMENTS) {
+      if (!out[el]) continue;
+      const { text, phrases } = parseStars(out[el] as string);
+      if (!phrases.length) continue;
+      out[el] = text;
+      emphasis[el] = phrases;
+    }
+    const texts = askAi && this.runner?.isConfigured() ? textsForEmphasis({ ...out, emphasis }) : {};
+    if (Object.keys(texts).length) {
+      try {
+        const { value } = await this.runner!.runJsonTask<Emphasis>({
+          purpose: 'text_emphasis',
+          model: getConfig().vision.instructionModel,
+          prompt: buildEmphasisPrompt(texts),
+          timeoutMs: 30_000,
+          maxAttempts: 1,
+          validate: json => {
+            const o = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
+            const picked: Emphasis = {};
+            for (const el of Object.keys(texts) as EmphasisElement[]) {
+              const phrases = acceptPhrases(texts[el] as string, o[el]);
+              if (phrases.length) picked[el] = phrases;
+            }
+            if (!Object.keys(picked).length) throw new VisionOutputError('No phrase copied from the text');
+            return picked;
+          }
+        });
+        Object.assign(emphasis, value);
+      } catch (err: any) {
+        this.logger.warn(`Yellow words not chosen (the line pattern is used): ${err?.message || err}`);
+      }
+    }
+    if (Object.keys(emphasis).length) out.emphasis = emphasis;
+    return out;
+  }
+
+  /**
    * Generates a new meme (Version 1) and persists document to MongoDB
    */
   async generateMeme(rawInput: GenerateMemeInput, options: GenerateMemeOptions = {}): Promise<MemeDocument> {
-    const input: GenerateMemeInput = { ...rawInput, assets: this.approveAssets(rawInput.assets) };
+    const manual = !options.pipeline || options.pipeline === 'manual';
+    const content = await this.withEmphasis(rawInput.content, manual);
+    const input: GenerateMemeInput = { ...rawInput, content, assets: this.approveAssets(rawInput.assets) };
     const memeId = randomUUID();
     const fullDesign = await this.designForNewMeme(input.design);
     const ratios = await this.measureAssets(input.assets);
@@ -1078,7 +1129,8 @@ export class MemeEngineService implements OnModuleInit {
    * saved (no record, no file), so trying a change costs nothing and leaves nothing behind in My Memes.
    */
   async previewManual(rawInput: GenerateMemeInput): Promise<{ image: string; width: number; height: number }> {
-    const input: GenerateMemeInput = { ...rawInput, assets: this.approveAssets(rawInput.assets) };
+    // the owner's *stars* show at once; the AI's choice is made once, when the meme is created (a preview stays quick)
+    const input: GenerateMemeInput = { ...rawInput, content: await this.withEmphasis(rawInput.content, false), assets: this.approveAssets(rawInput.assets) };
     const design = await this.designForNewMeme(input.design);
     const ratios = await this.measureAssets(input.assets);
     const memeType = input.layout?.memeType || 'trending_news';

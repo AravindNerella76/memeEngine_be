@@ -26,7 +26,7 @@ import { getConfig, VisionConfig } from '../config/app-config';
 import { buildChildEnv, buildCliSettings } from './vision-sandbox';
 import { GEMINI_DEFAULT_BASE, GEMINI_DEFAULT_MODEL, GeminiFailure, GeminiRequestError, buildGeminiRequestBody, classifyGeminiHttpError, geminiModelFor, isGeminiFailure, parseGeminiResponse, redactKey } from './vision-gemini-api';
 
-export type VisionPurpose = 'reference_analysis' | 'candidate_verification' | 'instruction_interpretation' | 'reaction_tagging' | 'reaction_suggestion' | 'probe';
+export type VisionPurpose = 'reference_analysis' | 'candidate_verification' | 'instruction_interpretation' | 'reaction_tagging' | 'reaction_suggestion' | 'text_emphasis' | 'text_reading' | 'probe';
 
 export type VisionErrorCode = 'NOT_CONFIGURED' | 'TIMEOUT' | 'AUTH' | 'CLI_ERROR' | 'BAD_OUTPUT' | 'UNSEEN_IMAGE';
 

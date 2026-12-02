@@ -70,6 +70,8 @@ export interface MemeContent {
   reactionContext?: string;        // E.g. "* BOSS AND AKHIL"
   punchline: string;               // '' = none (the reaction picture alone). Telugu punchline (e.g. "EKKESARU AYYA OKA METTU EKKESAV")
   itemLabels?: string[];           // Per-image subcaptions (e.g. "7 GATES OF VAIKUNTAM", "931 CRORES")
+  /** Yellow phrases of the headline / statement (design/emphasis.ts); without them the element's line pattern applies. */
+  emphasis?: { headline?: string[]; statement?: string[] };
 }
 
 /**
@@ -192,6 +194,8 @@ export interface DesignSpecifications {
    * How subject images fit their slots: 'cover' (fills slot, crops excess edges) or 'contain' (fits whole picture without cropping).
    */
   subjectFit?: 'cover' | 'contain';
+  /** This meme's logo place, instead of the one in Settings ('none': no logo on this meme). */
+  watermarkPosition?: 'auto' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'none';
 
   /**
    * How the reaction image sits in its panel, when the owner chose (or turned off) the automatic framing of stacked

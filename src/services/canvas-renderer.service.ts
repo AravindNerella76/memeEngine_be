@@ -14,6 +14,7 @@ import { analyzeReactionImage, drawReactionPlan, drawSoftBackground, planReactio
 import { EMOJI_FONT, ENGLISH_FONTS, FONT_FILES, TELUGU_FONTS } from '../design/fonts';
 import { ElementStyle, RenderStyle, resolveRenderStyle } from '../design/render-style';
 import type { WatermarkSettings } from '../design/settings';
+import { emphasisRuns } from '../design/emphasis';
 import { trimImageBorders } from './border-trim';
 
 export interface RenderResult {
@@ -324,9 +325,9 @@ export class CanvasRendererService implements OnModuleInit {
   }
 
   /** One line of meme text: outline (with shadow) then fill, as the house style always drew it. */
-  private drawStyledText(ctx: SKRSContext2D, text: string, x: number, y: number, el: ElementStyle, fillCss: string) {
+  private drawStyledText(ctx: SKRSContext2D, text: string, x: number, y: number, el: ElementStyle, fillCss: string, align: CanvasTextAlign = el.align) {
     ctx.save();
-    ctx.textAlign = el.align;
+    ctx.textAlign = align;
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
     ctx.miterLimit = 2;
@@ -457,13 +458,39 @@ export class CanvasRendererService implements OnModuleInit {
     ctx.restore();
   }
 
-  private drawFitted(ctx: SKRSContext2D, fit: FitResult, box: BoundingBox, el: ElementStyle, highlightLine: (lineIdx: number, line: string) => boolean) {
+  /**
+   * Draws fitted lines. Without `emphasis` a whole line is yellow or white (`highlightLine`). With it (the yellow phrases
+   * of `text`) a line is drawn in coloured runs, so the colour can change mid-line; a line `wholeLine` picks (an
+   * attribution) stays all yellow.
+   */
+  private drawFitted(
+    ctx: SKRSContext2D,
+    fit: FitResult,
+    box: BoundingBox,
+    el: ElementStyle,
+    highlightLine: (lineIdx: number, line: string) => boolean,
+    emphasis?: { text: string; phrases?: string[]; wholeLine?: (line: string) => boolean }
+  ) {
     const startY = this.firstLineY(box, fit.lines.length * fit.lineH, fit.lineH, el);
     const x = this.anchorX(box, el);
+    const runs = el.highlightCss && emphasis ? emphasisRuns(fit.lines, emphasis.text, emphasis.phrases) : null;
     fit.lines.forEach((line, idx) => {
       ctx.font = this.fontFor(line, el, fit.size);
-      const color = el.highlightCss && highlightLine(idx, line) ? el.highlightCss : el.fillCss;
-      this.drawStyledText(ctx, line, x, startY + idx * fit.lineH, el, color);
+      const y = startY + idx * fit.lineH;
+      const lineRuns = runs?.[idx];
+      const whole = Boolean(lineRuns && emphasis?.wholeLine?.(line));
+      if (!lineRuns || whole || lineRuns.length === 1) {
+        const hi = !lineRuns ? highlightLine(idx, line) : whole || lineRuns[0].hi;
+        this.drawStyledText(ctx, line, x, y, el, el.highlightCss && hi ? el.highlightCss : el.fillCss);
+        return;
+      }
+      // the runs side by side, starting where the whole line would start for its alignment
+      const total = ctx.measureText(line).width;
+      let cx = el.align === 'left' ? x : el.align === 'right' ? x - total : x - total / 2;
+      for (const r of lineRuns) {
+        this.drawStyledText(ctx, r.text, cx, y, el, r.hi ? el.highlightCss! : el.fillCss, 'left');
+        cx += ctx.measureText(r.text).width;
+      }
     });
   }
 
@@ -556,18 +583,28 @@ export class CanvasRendererService implements OnModuleInit {
     }
   }
 
-  /** The page's logo, read once from be/brand/watermark.png (null when the file is not there). */
+  /**
+   * The page's logo, read once: the one uploaded in Settings (kept in the database, set here by BrandLogoService), else
+   * be/brand/watermark.png, else none.
+   */
   private static watermarkImage: Promise<any | null> | null = null;
+  private static uploadedWatermark: Buffer | null = null;
   static watermarkPath = path.join(__dirname, '..', '..', 'brand', 'watermark.png');
   private loadWatermark(): Promise<any | null> {
     if (!CanvasRendererService.watermarkImage) {
+      const up = CanvasRendererService.uploadedWatermark;
       const p = CanvasRendererService.watermarkPath;
-      CanvasRendererService.watermarkImage = fs.existsSync(p) ? loadImage(p).catch(() => null) : Promise.resolve(null);
+      CanvasRendererService.watermarkImage = up ? loadImage(up).catch(() => null) : fs.existsSync(p) ? loadImage(p).catch(() => null) : Promise.resolve(null);
     }
     return CanvasRendererService.watermarkImage;
   }
   /** A new logo file was saved: read it again next time. */
   static forgetWatermark() {
+    CanvasRendererService.watermarkImage = null;
+  }
+  /** The logo uploaded in Settings (null: back to the built-in file). Every meme drawn after this uses it. */
+  static useUploadedWatermark(bytes: Buffer | null) {
+    CanvasRendererService.uploadedWatermark = bytes;
     CanvasRendererService.watermarkImage = null;
   }
 
@@ -580,7 +617,12 @@ export class CanvasRendererService implements OnModuleInit {
     if (!logo) return;
     const W = layout.canvasWidth;
     const H = layout.canvasHeight;
+    // the logo keeps its own shape: `size` is the side of a square of the same area, so a wide logo (a sticker of the
+    // page name) gets as much presence as a round badge of that size, not a sliver of it
     const d = Math.round(W * wm.size);
+    const ratio = logo.width > 0 && logo.height > 0 ? logo.width / logo.height : 1;
+    const lw = Math.min(Math.round(d * Math.sqrt(ratio)), Math.round(W * 0.6));
+    const lh = Math.round(lw / ratio);
     const margin = Math.round(W * 0.025);
     const section = layout.subjectSectionBox;
     let x: number;
@@ -592,19 +634,19 @@ export class CanvasRendererService implements OnModuleInit {
     let above = topRow.length ? Math.max(...topRow.map(({ s }) => s.box.y + s.box.height)) : section ? section.y + section.height : 0;
     for (const { i } of topRow) if (typeof labelTops[i] === 'number') above = Math.min(above, labelTops[i] as number);
     if (textTop !== null && textTop > firstY) above = Math.min(above, textTop);
-    if (wm.position === 'auto' && section && above - firstY > d * 1.3) {
-      x = Math.round((W - d) / 2);
-      y = Math.round(Math.max(firstY + margin, above - d - margin * 0.6));
+    if (wm.position === 'auto' && section && above - firstY > lh * 1.3) {
+      x = Math.round((W - lw) / 2);
+      y = Math.round(Math.max(firstY + margin, above - lh - margin * 0.6));
     } else {
       const pos = wm.position === 'auto' ? 'top-right' : wm.position;
-      x = pos.endsWith('left') ? margin : W - d - margin;
-      y = pos.startsWith('top') ? margin : H - d - margin;
+      x = pos.endsWith('left') ? margin : W - lw - margin;
+      y = pos.startsWith('top') ? margin : H - lh - margin;
     }
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, wm.opacity));
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(logo, 0, 0, logo.width, logo.height, x, y, d, d);
+    ctx.drawImage(logo, 0, 0, logo.width, logo.height, x, y, lw, lh);
     ctx.restore();
   }
 
@@ -723,7 +765,7 @@ export class CanvasRendererService implements OnModuleInit {
       const fit = this.fitText(ctx, headerText, headerBox, el, this.startSize(specs, 'headline', el));
       if (!fit) throw new TextFitError('headline', 'The headline does not fit in the header banner.');
       textFit.headline = { size: fit.size, lines: fit.lines.length };
-      this.drawFitted(ctx, fit, headerBox, el, idx => this.patternLine(el, idx));
+      this.drawFitted(ctx, fit, headerBox, el, idx => this.patternLine(el, idx), { text: headerText, phrases: content.emphasis?.headline });
     }
 
     // 4a. Statement in its own band between the pictures and the reaction (grows up over the pictures only if it must)
@@ -745,7 +787,11 @@ export class CanvasRendererService implements OnModuleInit {
       textFit.statement = { size: fit.size, lines: fit.lines.length };
       ctx.fillStyle = style.canvas.headerBackground;
       ctx.fillRect(band.x, box.y - pad, band.width, band.y + band.height - (box.y - pad));
-      this.drawFitted(ctx, fit, box, el, (idx, line) => line.startsWith('-') || line.startsWith('~') || this.patternLine(el, idx));
+      this.drawFitted(ctx, fit, box, el, (idx, line) => line.startsWith('-') || line.startsWith('~') || this.patternLine(el, idx), {
+        text: stmtText,
+        phrases: content.emphasis?.statement,
+        wholeLine: line => line.startsWith('-') || line.startsWith('~')
+      });
     }
 
     // 4. Statement / quote overlay (grows upward within the subject section if needed)
@@ -765,7 +811,11 @@ export class CanvasRendererService implements OnModuleInit {
       textFit.statement = { size: fit.size, lines: fit.lines.length };
       sectionTextTop = this.blockBounds(fit, box, el).top;
       this.drawShade(ctx, layout.subjectSectionBox, this.blockBounds(fit, box, el), el.shadeAlpha);
-      this.drawFitted(ctx, fit, box, el, (idx, line) => line.startsWith('-') || line.includes('PRODUCER') || this.patternLine(el, idx));
+      this.drawFitted(ctx, fit, box, el, (idx, line) => line.startsWith('-') || line.includes('PRODUCER') || this.patternLine(el, idx), {
+        text: stmtText,
+        phrases: content.emphasis?.statement,
+        wholeLine: line => line.startsWith('-') || line.includes('PRODUCER')
+      });
     }
 
     // 5. Bullet points: one size for all bullets, each bullet may wrap

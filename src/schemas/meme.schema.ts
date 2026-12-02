@@ -38,6 +38,10 @@ export class MemeContentSchema {
 
   @Prop([String])
   itemLabels?: string[];
+
+  /** Yellow phrases per element ({ headline?: string[]; statement?: string[] }), see design/emphasis.ts. */
+  @Prop({ type: Object })
+  emphasis?: { headline?: string[]; statement?: string[] };
 }
 
 @Schema({ _id: false })
@@ -203,6 +207,10 @@ export class DesignSpecificationsSchema {
   /** The owner's choice for how the reaction image is framed ({ split?, focus? }); absent = automatic. */
   @Prop({ type: Object })
   reactionFraming?: Record<string, unknown>;
+
+  /** This meme's logo place, instead of the one in Settings ('none': no logo). Absent = Settings. */
+  @Prop()
+  watermarkPosition?: string;
 }
 
 @Schema({ _id: false })

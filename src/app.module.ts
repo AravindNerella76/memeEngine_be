@@ -6,6 +6,10 @@ import { WhatsAppLoginController } from './auth/whatsapp-login.controller';
 import { WhatsAppLoginService } from './auth/whatsapp-login.service';
 import { PushController } from './controllers/push.controller';
 import { ImageConvertController } from './controllers/image-convert.controller';
+import { TextFromImageController } from './controllers/text-from-image.controller';
+import { BrandLogoController } from './controllers/brand-logo.controller';
+import { BrandLogoService } from './services/brand-logo.service';
+import { BrandLogo, BrandLogoSchema } from './schemas/brand-logo.schema';
 import { PushService } from './services/push.service';
 import { PushDevice, PushDeviceSchema, PushKeys, PushKeysSchema } from './schemas/push.schemas';
 import { SignInAlertService } from './services/signin-alerts.service';
@@ -86,7 +90,8 @@ import { LinkController } from './controllers/link.controller';
       { name: PushKeys.name, schema: PushKeysSchema },
       { name: ExpoPushDevice.name, schema: ExpoPushDeviceSchema },
       { name: ScheduledPost.name, schema: ScheduledPostSchema },
-      { name: MediaInsight.name, schema: MediaInsightSchema }
+      { name: MediaInsight.name, schema: MediaInsightSchema },
+      { name: BrandLogo.name, schema: BrandLogoSchema }
     ])
   ],
   controllers: [
@@ -104,6 +109,8 @@ import { LinkController } from './controllers/link.controller';
     ReactionController,
     PushController,
     ImageConvertController,
+    TextFromImageController,
+    BrandLogoController,
     ScheduleController,
     VideoController,
     InsightsController,
@@ -143,6 +150,7 @@ import { LinkController } from './controllers/link.controller';
     VideoService,
     InsightsService,
     ReactionIntelligenceService,
+    BrandLogoService,
     InstagramLinkService
   ],
 })
