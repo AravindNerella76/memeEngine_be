@@ -68,6 +68,8 @@ import { InsightsService } from './services/insights.service';
 import { ReactionIntelligenceService } from './services/reaction-intelligence.service';
 import { InstagramLinkService } from './services/instagram-link.service';
 import { LinkController } from './controllers/link.controller';
+import { PhoneUploadController } from './controllers/phone-upload.controller';
+import { PhoneUploadService } from './services/phone-upload.service';
 
 @Module({
   imports: [
@@ -115,7 +117,8 @@ import { LinkController } from './controllers/link.controller';
     VideoController,
     InsightsController,
     ReactionSwapController,
-    LinkController
+    LinkController,
+    PhoneUploadController
   ],
   providers: [
     AuthService,
@@ -151,7 +154,8 @@ import { LinkController } from './controllers/link.controller';
     InsightsService,
     ReactionIntelligenceService,
     BrandLogoService,
-    InstagramLinkService
+    InstagramLinkService,
+    PhoneUploadService
   ],
 })
 export class AppModule {}
