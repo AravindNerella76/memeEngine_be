@@ -6,6 +6,7 @@ import { END_SESSION_PREFIX } from '../auth/whatsapp-login.service';
 import { WhatsAppService } from './whatsapp.service';
 import { WhatsAppCredentialsService } from './whatsapp-credentials.service';
 import { PushService } from './push.service';
+import { WhatsAppMembersService } from './whatsapp-members.service';
 
 export interface AlertRecord {
   at: Date;
@@ -33,7 +34,8 @@ export class SignInAlertService implements OnModuleInit {
     private readonly auth: AuthService,
     @Optional() private readonly whatsapp?: WhatsAppService,
     @Optional() private readonly credentials?: WhatsAppCredentialsService,
-    @Optional() private readonly push?: PushService
+    @Optional() private readonly push?: PushService,
+    @Optional() private readonly members?: WhatsAppMembersService
   ) {}
 
   onModuleInit(): void {
@@ -49,10 +51,11 @@ export class SignInAlertService implements OnModuleInit {
     } catch {
       /* the server setting then */
     }
-    return String(list || '')
-      .split(',')
-      .map(s => s.trim())
-      .filter(n => n && n !== except);
+    // alerts carry an IP address and a button that ends a sign-in: owners only, never friends
+    const numbers = this.members
+      ? (await this.members.resolve(list)).filter(m => m.role === 'owner').map(m => m.phone)
+      : String(list || '').split(',').map(s => s.trim());
+    return numbers.filter(n => n && n !== except);
   }
 
   async onSignIn(e: SignInEvent): Promise<AlertRecord | null> {

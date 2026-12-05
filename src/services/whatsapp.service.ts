@@ -30,6 +30,9 @@ import { loadImage } from '@napi-rs/canvas';
 import { OUTPUT_ROOT } from '../security/path-guard';
 import { ReactionLibraryService } from './reaction-library.service';
 import { InstagramLinkService, parseInstagramLink } from './instagram-link.service';
+import { MemeSlot, WhatsAppMembersService } from './whatsapp-members.service';
+import { Member } from '../config/whatsapp-members';
+import { parseLoginCode } from '../auth/whatsapp-challenges';
 import { ReactionAnalysis, ReactionFraming, analyzeReactionImage } from './reaction-framing';
 import {
   SHEET_PAGE,
@@ -212,7 +215,9 @@ export class WhatsAppService {
     // "Schedule 7pm" under a finished meme: the studio's planner posts it then, with every app closed
     @Optional() private readonly scheduler?: PostSchedulerService,
     // the best posting hours (from past posts), offered as tap choices when no time is given
-    @Optional() private readonly insights?: InsightsService
+    @Optional() private readonly insights?: InsightsService,
+    // owner or friend, daily limits and who did what; without it every allowed number is an owner
+    @Optional() private readonly members?: WhatsAppMembersService
   ) {
     if (!fs.existsSync(this.mediaDir)) {
       fs.mkdirSync(this.mediaDir, { recursive: true });
@@ -238,6 +243,50 @@ export class WhatsAppService {
     if (!this.credentials) return env;
     const c = await this.credentials.getEffective();
     return { ...env, accessToken: c.accessToken, phoneNumberId: c.phoneNumberId, verifyToken: c.verifyToken, appSecret: c.appSecret, allowedPhone: c.allowedPhone };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Owner or friend (Settings > WhatsApp > People)
+  // ---------------------------------------------------------------------------------------------
+
+  /** What this number may do; null when it is not on the allowed list. */
+  private async memberOf(phone: string): Promise<Member | null> {
+    const cfg = await this.currentCredentials();
+    if (!isAllowedPhone(cfg.allowedPhone, phone)) return null;
+    const digits = phone.replace(/\D/g, '');
+    if (!this.members) return { phone: digits, name: '', role: 'owner', paused: false, dailyLimit: 0, canPost: true };
+    return (await this.members.resolve(cfg.allowedPhone)).find(m => m.phone === digits) || null;
+  }
+
+  private async canPost(phone: string): Promise<boolean> {
+    const m = await this.memberOf(phone);
+    return Boolean(m && !m.paused && m.canPost);
+  }
+
+  private async refusePosting(to: string): Promise<void> {
+    await this.sendTextMessage(to, '🔒 Posting to Instagram is not switched on for your number. Your meme is saved: ask the owner to post it.');
+  }
+
+  /** Holds a place in today's allowance. False when it is used up (the person has been told). */
+  private async takeSlot(session: WhatsAppSessionDocument, to: string): Promise<{ slot: MemeSlot | null } | false> {
+    if (!this.members) return { slot: null };
+    const member = await this.memberOf(to);
+    if (!member) return { slot: null };
+    const slot = await this.members.reserve(member);
+    if (slot) return { slot };
+    if (session.lastGeneratedMemeId) {
+      session.state = 'AWAITING_APPROVAL';
+      await session.save();
+    } else await this.resetSession(session);
+    await this.sendTextMessage(to, `🛑 You have made your ${member.dailyLimit} memes for today. Try again tomorrow, or ask the owner for a higher limit.`);
+    return false;
+  }
+
+  /** Layouts are shared by everyone: only an owner renames or deletes them. */
+  private async refuseLayoutChange(to: string): Promise<boolean> {
+    if ((await this.memberOf(to))?.role === 'owner') return false;
+    await this.sendTextMessage(to, '🔒 Only the owner can rename or delete saved layouts.');
+    return true;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -679,10 +728,17 @@ export class WhatsAppService {
    * signing in (and has been answered), false when the chat should handle it as usual. A code from a number that is not
    * allowed is never approved: it falls through to the usual "authorized users only" answer.
    */
-  private async answerSignIn(from: string, message: any, allowed: boolean): Promise<boolean> {
+  private async answerSignIn(from: string, message: any, allowed: boolean, friend = false): Promise<boolean> {
     if (!this.login) return false;
     let reply: BotReply | null = null;
     try {
+      if (friend && this.isSignInMessage(message)) {
+        // as for a stranger, the waiting page is told this number cannot approve it
+        if (message.type === 'text') await this.login.onWhatsAppText(from, message.text?.body, false);
+        await this.sendTextMessage(from, '🔒 Your number can use the bot, but only the owner can sign in to the studio or sign devices out.');
+        return true;
+      }
+      if (friend) return false;
       if (message?.type === 'text') reply = await this.login.onWhatsAppText(from, message.text?.body, allowed);
       else if (message?.type === 'interactive') {
         const id = message.interactive?.button_reply?.id || message.interactive?.list_reply?.id;
@@ -703,6 +759,18 @@ export class WhatsAppService {
     return true;
   }
 
+  /** A sign-in code, "Sign out everywhere", or a tap on a sign-in button. */
+  private isSignInMessage(message: any): boolean {
+    if (message?.type === 'text') {
+      const text = String(message.text?.body || '').trim();
+      if (/^(sign|log) ?out (everywhere|all)[.!]*$/i.test(text)) return true;
+      const code = parseLoginCode(text);
+      return Boolean(code && (code.explicit || this.login?.challenges.knows(code.code)));
+    }
+    const id = message?.interactive?.button_reply?.id || message?.button?.payload;
+    return String(id || '').startsWith('auth:');
+  }
+
   /**
    * Conversational state machine for handling messages from a user
    */
@@ -710,7 +778,12 @@ export class WhatsAppService {
     const cfg = await this.currentCredentials();
     const allowed = isAllowedPhone(cfg.allowedPhone, from);
     // A studio sign-in code (or "Sign out everywhere") is answered before anything else and never touches the meme chat
-    if (await this.answerSignIn(from, message, allowed)) return;
+    const member = allowed ? await this.memberOf(from) : null;
+    if (member?.paused) {
+      await this.sendTextMessage(from, '⏸️ Your access to this bot is paused. Ask the owner to switch it on again.');
+      return;
+    }
+    if (await this.answerSignIn(from, message, allowed, member?.role === 'friend')) return;
     // Security check: restrict to configured phone number if specified
     // Fail closed: with no allowed number configured nobody is authorised. Several numbers may be allowed.
     if (!allowed) {
@@ -1441,6 +1514,8 @@ export class WhatsAppService {
    * that picture instead of failing.
    */
   private async generateAndSendMeme(session: WhatsAppSessionDocument, to: string): Promise<void> {
+    const taken = await this.takeSlot(session, to);
+    if (!taken) return;
     // From here the meme takes minutes: let the person's next message through (status, reset) while it is made
     const run = this.beginRun(to, 'viral');
     this.yieldLane();
@@ -1482,6 +1557,7 @@ export class WhatsAppService {
         }
       }
 
+      await taken.slot?.done(meme?.memeId || null, session.punchline || ''); // a dropped meme still counts
       // Reset was sent while it was being made: the meme is saved in the studio, but nothing is delivered into the fresh chat
       await voice.drain();
       if (run.cancelled) {
@@ -1518,6 +1594,7 @@ export class WhatsAppService {
       await session.save();
       await this.offerRetry(session, to, `❌ *I could not make that meme:*\n${this.clipError(err)}\n\nYour pictures and punchline are saved.`);
     } finally {
+      taken.slot?.release();
       stopWatching();
       this.endRun(to, run);
     }
@@ -1709,6 +1786,8 @@ export class WhatsAppService {
       ? `👉 *${session.manualSubjectFit === 'contain' ? 'Fill' : 'Fit'}* — Switch to ${session.manualSubjectFit === 'contain' ? 'Fill & Crop' : 'Fit Whole Image (No Crop)'}\n`
       : '';
 
+    const mayPost = await this.canPost(to);
+
     // The same words when the buttons cannot be shown
     const previewCaption =
       `🎭 *Meme Ready for Review!*\n\n` +
@@ -1716,7 +1795,7 @@ export class WhatsAppService {
       `💬 *Punchline*: ${punchline || '(none)'}\n\n` +
       `Reply:\n` +
       fitHint +
-      `👉 *Approve* — Publish to Instagram (@kanyaraasi_memes)\n` +
+      (mayPost ? `👉 *Approve* — Publish to Instagram (@kanyaraasi_memes)\n` : '') +
       `👉 Send a new photo to *replace* image (or caption "replace reaction")\n` +
       `👉 *Reset* — Discard this meme`;
 
@@ -1726,16 +1805,16 @@ export class WhatsAppService {
       `🎭 *Your meme is ready*\n\n` +
       (headline ? `📌 ${clip(headline, 120)}\n` : '') +
       (punchline ? `💬 ${clip(punchline, 260)}\n\n` : `💬 No punchline\n\n`) +
-      `📝 Caption ready for Instagram. Send *Caption: your text* to change it.\n` +
+      (mayPost ? `📝 Caption ready for Instagram. Send *Caption: your text* to change it.\n` : '') +
       (session.mode === 'manual' ? `Send *${session.manualSubjectFit === 'contain' ? 'Fill' : 'Fit'}* to change the cropping. ` : '') +
       `Send a photo to replace an image.` +
       (this.reactions ? ` Send *Library* to try one of your saved reactions.` : '') +
-      (this.scheduler ? `\n⏰ Send *Schedule* (or *Schedule 7pm*) to post it later.` : '');
+      (this.scheduler && mayPost ? `\n⏰ Send *Schedule* (or *Schedule 7pm*) to post it later.` : '');
 
     // Send image preview to user: uploaded to WhatsApp itself, so it arrives even when the server's public address is not reachable
     const localFile: string | undefined = meme.outputPaths?.jpeg || meme.outputPaths?.png;
     const pic = { filePath: localFile, mimeType: localFile && /\.png$/i.test(localFile) ? 'image/png' : 'image/jpeg', url: publicImageUrl };
-    let sent = memeId ? await this.sendImageWithButtons(to, pic, buttonBody, this.reviewButtons(memeId)) : false;
+    let sent = memeId ? await this.sendImageWithButtons(to, pic, buttonBody, this.reviewButtons(memeId, mayPost)) : false;
     if (!sent) sent = await this.sendPicture(to, pic, previewCaption);
     if (!sent) {
       // Fallback to text with link if image send fails
@@ -1756,9 +1835,9 @@ export class WhatsAppService {
   // ---------------------------------------------------------------------------------------------
 
   /** The three buttons. The id carries the meme, so a tap on an older meme's buttons never acts on a newer one. */
-  private reviewButtons(memeId: string): { id: string; title: string }[] {
+  private reviewButtons(memeId: string, mayPost: boolean): { id: string; title: string }[] {
     return [
-      { id: `pub:${memeId}`, title: '✅ Publish' },
+      ...(mayPost ? [{ id: `pub:${memeId}`, title: '✅ Publish' }] : []),
       { id: `pl:${memeId}`, title: 'Change punchline' },
       { id: `no:${memeId}`, title: '🗑️ Discard' }
     ];
@@ -1767,13 +1846,15 @@ export class WhatsAppService {
   /** The buttons again, without the picture (after a question or a change), or plain words when buttons cannot be sent. */
   private async sendReviewActions(session: WhatsAppSessionDocument, to: string): Promise<void> {
     if (!session.lastGeneratedMemeId) return;
-    const sent = await this.sendButtonsMessage(to, 'What next for this meme?', this.reviewButtons(session.lastGeneratedMemeId));
-    if (!sent) await this.sendTextMessage(to, 'What next? *Approve* publishes it to Instagram, *Reset* discards it, or send a photo to replace an image.');
+    const mayPost = await this.canPost(to);
+    const sent = await this.sendButtonsMessage(to, 'What next for this meme?', this.reviewButtons(session.lastGeneratedMemeId, mayPost));
+    if (!sent) await this.sendTextMessage(to, `What next? ${mayPost ? '*Approve* publishes it to Instagram, ' : ''}*Reset* discards it, or send a photo to replace an image.`);
   }
 
   /** Posts the meme waiting for approval to Instagram with its caption. Only ever reached by "Approve"/"Publish" or the Publish button. */
   private async publishCurrent(session: WhatsAppSessionDocument, from: string): Promise<void> {
     if (!session.lastGeneratedMemeId) return;
+    if (!(await this.canPost(from))) return this.refusePosting(from);
     await this.sendTextMessage(from, '🚀 *Publishing to Instagram (@kanyaraasi_memes)...* Please wait 10-20 seconds.');
     try {
       const pubResult = await this.instagramPublisher.publishMeme(
@@ -1781,6 +1862,8 @@ export class WhatsAppService {
         undefined,
         session.lastGeneratedCaption || buildCaption({ punchline: session.punchline || '' }) || 'Meme by @kanyaraasi_memes'
       );
+
+      await this.members?.record(from, 'published', session.lastGeneratedMemeId, session.punchline || '');
 
       await this.sendTextMessage(
         from,
@@ -1874,6 +1957,7 @@ export class WhatsAppService {
 
   /** "Schedule" under a finished meme: with a time, straight to the confirmation; without one, the question. */
   private async startSchedule(session: WhatsAppSessionDocument, from: string, when: string): Promise<void> {
+    if (!(await this.canPost(from))) return this.refusePosting(from);
     if (!this.scheduler) {
       await this.sendTextMessage(from, '⚠️ Planning posts is not available on this server. Tap *Publish* to post now, or plan it in the studio.');
       return;
@@ -1989,6 +2073,8 @@ export class WhatsAppService {
       await this.askScheduleTime(session, from);
       return;
     }
+    // the right may have been switched off while the time was being chosen
+    if (!(await this.canPost(from))) return this.leaveSchedule(session, from, '🔒 Posting to Instagram is not switched on for your number.');
     const tz = this.timeZone;
     const now = new Date();
     if (at.getTime() < now.getTime() + 60_000) {
@@ -2001,6 +2087,7 @@ export class WhatsAppService {
         now
       );
       const { post, warnings } = await this.scheduler.create(input);
+      await this.members?.record(from, 'scheduled', memeId, session.punchline || '');
       await this.resetSession(session);
       await this.sendTextMessage(
         from,
@@ -2027,6 +2114,10 @@ export class WhatsAppService {
 
   /** "Scheduled": the planned posts (soonest first), numbered so "Cancel 2" can name one. */
   private async listPlannedPosts(session: WhatsAppSessionDocument, from: string): Promise<void> {
+    if ((await this.memberOf(from))?.role !== 'owner') {
+      await this.sendTextMessage(from, '🔒 Only the owner can see or cancel planned posts.');
+      return;
+    }
     if (!this.scheduler) {
       await this.sendTextMessage(from, '⚠️ Planning posts is not available on this server.');
       return;
@@ -2057,6 +2148,10 @@ export class WhatsAppService {
 
   /** "Cancel 2": cancels the second post of the last list (it stays in the planner as cancelled). */
   private async cancelPlannedPost(session: WhatsAppSessionDocument, from: string, n: number): Promise<void> {
+    if ((await this.memberOf(from))?.role !== 'owner') {
+      await this.sendTextMessage(from, '🔒 Only the owner can see or cancel planned posts.');
+      return;
+    }
     const postId = session.scheduleIds?.[n - 1];
     if (!postId || !this.scheduler) {
       await this.sendTextMessage(from, `There is no post ${n} in the last list. Send *Scheduled* to see them again.`);
@@ -2367,6 +2462,8 @@ export class WhatsAppService {
   }
 
   private async generateManualMeme(session: WhatsAppSessionDocument, to: string): Promise<void> {
+    const taken = await this.takeSlot(session, to);
+    if (!taken) return;
     const run = this.beginRun(to, 'manual');
     run.stage = STAGE_WORDS.render;
     session.state = 'GENERATING';
@@ -2442,6 +2539,7 @@ export class WhatsAppService {
       const withFraming = session.reactionFraming ? { ...(design || {}), reactionFraming: session.reactionFraming as ReactionFraming } : design;
       const withFit = session.manualSubjectFit ? { ...(withFraming || {}), subjectFit: session.manualSubjectFit } : withFraming;
       const meme = await this.memeEngine.generateMeme({ content, assets: reactionImage2 ? { subjectImages, reactionImage, reactionImage2 } : { subjectImages, reactionImage }, design: withFit as any, layout: finalLayout });
+      await taken.slot?.done(meme?.memeId || null, session.punchline || '');
       if (run.cancelled) return; // Reset was sent meanwhile: the meme is saved in the studio, nothing is delivered
       this.noteLibraryUse(session);
       await this.deliverMeme(session, to, meme, session.punchline);
@@ -2453,6 +2551,7 @@ export class WhatsAppService {
       await session.save();
       await this.offerRetry(session, to, `❌ *I could not make that meme:*\n${this.clipError(err)}\n\nYour pictures and words are saved.`);
     } finally {
+      taken.slot?.release();
       this.endRun(to, run);
     }
   }
@@ -2925,6 +3024,7 @@ export class WhatsAppService {
 
     const rename = /^(?:name|rename)\s+(\d{1,3})\s+(.+)$/i.exec(text);
     if (rename) {
+      if (await this.refuseLayoutChange(from)) return true;
       const doc = await this.formats.getByPosition(Number(rename[1]));
       if (!doc) {
         await this.sendTextMessage(from, `I do not have layout ${rename[1]}. Send *Layouts* to see the list.`);
@@ -2941,6 +3041,7 @@ export class WhatsAppService {
 
     const del = /^delete layout\s+(\d{1,3})$/.exec(lower);
     if (del) {
+      if (await this.refuseLayoutChange(from)) return true;
       const doc = await this.formats.getByPosition(Number(del[1]));
       if (!doc) {
         await this.sendTextMessage(from, `I do not have layout ${del[1]}. Send *Layouts* to see the list.`);

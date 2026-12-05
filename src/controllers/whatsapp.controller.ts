@@ -1,10 +1,11 @@
-import { BadRequestException, Controller, Delete, Get, Post, Put, Query, Body, Res, Req, Headers, HttpCode, Logger, Optional, RawBodyRequest } from '@nestjs/common';
+import { BadRequestException, Controller, Delete, Get, Param, Post, Put, Query, Body, Res, Req, Headers, HttpCode, Logger, Optional, RawBodyRequest } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { verifyMetaSignature } from '../security/http-guards';
 import { WhatsAppService } from '../services/whatsapp.service';
 import { CREDENTIAL_FIELDS, CredentialField, WhatsAppCredentialsService, WhatsAppStatus } from '../services/whatsapp-credentials.service';
 import { Public } from '../auth/public.decorator';
 import { WhatsAppLoginService } from '../auth/whatsapp-login.service';
+import { ActivityView, MemberView, WhatsAppMembersService } from '../services/whatsapp-members.service';
 
 @Controller('api/whatsapp')
 export class WhatsAppController {
@@ -14,7 +15,8 @@ export class WhatsAppController {
     private readonly whatsappService: WhatsAppService,
     private readonly credentials: WhatsAppCredentialsService,
     // the sign-in page shows the bot's number: look it up again after the token or phone number ID changes
-    @Optional() private readonly whatsappLogin?: WhatsAppLoginService
+    @Optional() private readonly whatsappLogin?: WhatsAppLoginService,
+    @Optional() private readonly members?: WhatsAppMembersService
   ) {}
 
   /**
@@ -73,6 +75,24 @@ export class WhatsAppController {
   @HttpCode(200)
   async getStatus(@Query('check') check?: string): Promise<WhatsAppStatus> {
     return this.credentials.status(check === '1' || check === 'true');
+  }
+
+  /** Every allowed number with its name, role and limits (signed-in studio only). */
+  @Get('members')
+  listMembers(): Promise<MemberView[]> {
+    return this.members!.list();
+  }
+
+  @Put('members/:phone')
+  updateMember(@Param('phone') phone: string, @Body() body: Record<string, unknown>): Promise<MemberView[]> {
+    return this.members!.update(phone, body || {});
+  }
+
+  /** Who made, posted or scheduled what through the bot, newest first. */
+  @Get('activity')
+  activity(@Query('phone') phone?: string): Promise<ActivityView[]> {
+    // digits only: a query string can also arrive as an object, which must never reach the database filter
+    return this.members!.recent(typeof phone === 'string' ? phone.replace(/\D/g, '') : undefined);
   }
 
   /**

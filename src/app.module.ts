@@ -46,6 +46,8 @@ import { MemeFormat, MemeFormatSchema } from './schemas/meme-format.schema';
 import { FormatLibraryService } from './services/format-library.service';
 import { WhatsAppCredentials, WhatsAppCredentialsSchema } from './schemas/whatsapp-credentials.schema';
 import { WhatsAppCredentialsService } from './services/whatsapp-credentials.service';
+import { WhatsAppActivity, WhatsAppActivitySchema, WhatsAppMember, WhatsAppMemberSchema } from './schemas/whatsapp-member.schema';
+import { WhatsAppMembersService } from './services/whatsapp-members.service';
 import { FormatController } from './controllers/format.controller';
 import { ThumbnailService } from './services/thumbnail.service';
 import { ReactionImage, ReactionImageSchema } from './schemas/reaction-image.schema';
@@ -84,6 +86,8 @@ import { PhoneUploadService } from './services/phone-upload.service';
       { name: WhatsAppSession.name, schema: WhatsAppSessionSchema },
       { name: MemeFormat.name, schema: MemeFormatSchema },
       { name: WhatsAppCredentials.name, schema: WhatsAppCredentialsSchema },
+      { name: WhatsAppMember.name, schema: WhatsAppMemberSchema },
+      { name: WhatsAppActivity.name, schema: WhatsAppActivitySchema },
       { name: AuthUser.name, schema: AuthUserSchema },
       { name: AuthSession.name, schema: AuthSessionSchema },
       { name: ReactionImage.name, schema: ReactionImageSchema },
@@ -146,6 +150,7 @@ import { PhoneUploadService } from './services/phone-upload.service';
     WhatsAppService,
     FormatLibraryService,
     WhatsAppCredentialsService,
+    WhatsAppMembersService,
     PushService,
     SignInAlertService,
     HealthService,
